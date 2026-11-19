@@ -68,16 +68,17 @@ channel consumes its normal QDOS CDB plus a separate 512-byte read buffer.
 With `channel_stats: true` in `snl_config.json`, events look like:
 
 ```text
-11/14/2026 09:08:07 SNL OPEN handle=100 drive=1 mode=1 file='source_zip' active=1 peak=1
-11/14/2026 09:08:07 SNL OPEN handle=101 drive=1 mode=2 file='output_bas' active=2 peak=2
-11/14/2026 09:08:07 SNL CLOSE handle=101 file='output_bas' active=1 peak=2
-11/14/2026 09:08:07 SNL CLOSE handle=100 file='source_zip' active=0 peak=2
-11/14/2026 09:08:07 SNL SUMMARY reason='shutdown' opens=2 closes=2 rejected=0 active=0 peak=2
+11/14/2026 09:08:07.123 SNL OPEN handle=100 drive=1 mode=1 file='source_zip' active=1 peak=1
+11/14/2026 09:08:07.125 SNL OPEN handle=101 drive=1 mode=2 file='output_bas' active=2 peak=2
+11/14/2026 09:08:07.342 SNL CLOSE handle=101 file='output_bas' active=1 peak=2
+11/14/2026 09:08:07.344 SNL CLOSE handle=100 file='source_zip' active=0 peak=2
+11/14/2026 09:08:07.350 SNL SUMMARY reason='shutdown' opens=2 closes=2 rejected=0 active=0 peak=2
 ```
 
-Every daemon console line is prefixed with host-local `MM/DD/YYYY HH:MM:SS`,
+Every daemon console line is prefixed with host-local `MM/DD/YYYY HH:MM:SS.mmm`,
 including startup, statistics, trace output, and reported serial errors.
-Timestamps have one-second precision.
+Timestamps include three fractional digits for millisecond resolution; actual
+timing accuracy depends on the host clock and scheduling.
 
 - `active`: currently open handled sessions, including directory snapshots.
 - `peak`: highest active count since daemon startup.

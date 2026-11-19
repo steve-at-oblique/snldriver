@@ -22,8 +22,8 @@ READY_TOKEN_LENGTH = 16  # two 32-bit values encoded as ASCII A..P nibbles
 
 
 def log_message(message, *, file=None, flush=True):
-    """Prefix each console line with the host's local date/time to seconds."""
-    timestamp = datetime.datetime.now().strftime("%m/%d/%Y %H:%M:%S")
+    """Prefix each console line with the host's local date/time to milliseconds."""
+    timestamp = datetime.datetime.now().strftime("%m/%d/%Y %H:%M:%S.%f")[:-3]
     for line in str(message).splitlines() or [""]:
         try:
             print(f"{timestamp} {line}", file=file, flush=flush)

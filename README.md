@@ -154,7 +154,7 @@ for bootstrapping or another program. Restart it after configuration changes.
 `channel_stats` defaults to true and reports OPEN/CLOSE events plus current
 and peak channel counts. Set `trace` to true for detailed protocol diagnostics.
 Every output line carries the host-local date and time as
-`MM/DD/YYYY HH:MM:SS`. Ctrl-C closes sessions and prints a summary.
+`MM/DD/YYYY HH:MM:SS.mmm`. Ctrl-C closes sessions and prints a summary.
 
 ## QL installation and use
 

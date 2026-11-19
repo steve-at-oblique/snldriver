@@ -21,7 +21,7 @@ class LoggingTests(unittest.TestCase):
         clock.now.return_value = frozen
         clock.side_effect = real_datetime
         self.addCleanup(self.clock_patch.stop)
-        self.prefix = "11/14/2026 09:08:07 "
+        self.prefix = "11/14/2026 09:08:07.123 "
 
     def test_multiline_stdout_stderr_and_blank_messages(self):
         output, errors = io.StringIO(), io.StringIO()
