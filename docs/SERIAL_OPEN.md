@@ -38,7 +38,7 @@ Implemented QDOS calls
 * FS.MDINF: ten-byte medium label and capped free/total sector counts.
 * IO.PEND, IO.FBYTE, IO.FLINE, IO.FSTRG, IO.SBYTE, IO.SSTRG.
 * FS.LOAD and FS.SAVE: long byte counts, split into at most 512-byte packets.
-* FS.HEADR (14–64 bytes), FS.HEADS (first 14 bytes), FS.CHECK, FS.FLUSH.
+* FS.HEADR (0–64 bytes; larger requests return 64), FS.HEADS (first 14 bytes), FS.CHECK, FS.FLUSH.
 * FS.POSAB and FS.POSRE: signed positions clamped to [0, file length].
   EOF is returned at the end limit. Payload position zero excludes metadata.
 * Format, rename, truncate, dates, versions and extended information return
@@ -532,3 +532,17 @@ sessions. See [protocol, statistics and hardware tests](MULTIPLE_CHANNELS.md).
 
 V2.33 retains this protocol and gives directory-scan channels unique QDOS
 identities to prevent WCOPY destination-open conflicts. See the same test plan.
+
+## V2.41 root-directory compatibility
+
+Ordinary and shared OPEN requests for a bare SNL drive root (for example,
+`OPEN #3,snl1_`) are normalized to directory snapshots, like explicit directory
+opens. Root create, overwrite and delete remain rejected. This supports
+applications that probe their destination directory using ordinary OPEN. QL2PC conversion output to SNL passed under SMSQ/E with the
+Pointer Environment, and root OPEN/CLOSE passed on a stock 128K QDOS QL.
+V2.41 also retains the short file-header read fix verified with QED in V2.40. No daemon update is
+required.
+
+QED loading and saving a separate text copy to SNL passed with the V2.40
+short-header fix. V2.41 retains that fix. No complete V2.41 regression suite
+or new throughput run has been reported.

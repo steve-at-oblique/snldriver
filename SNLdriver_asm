@@ -31,7 +31,7 @@
 ; Applies to Steve Jennen's original contributions. Existing third-party
 ; copyright and redistribution notices are retained at the end of this file.
 ;
-; Version       : 2.39 (Minerva USB direct transmit)
+; Version       : 2.41 (ordinary root directory opens)
 ; Wire protocol : SNL v2, with readiness handshake and directory support
 ; Target        : Sinclair QL / Motorola 68000 instruction set
 ; Assembler     : Talent/Quanta Assembler 2.02
@@ -163,7 +163,7 @@ boot_err bsr      dbg_boot
          rts
 
 banner   dc.w     67                        ; text bytes only; exclude Talent alignment padding
-         dc.b     'SNL Device driver V2.39 - BSD-2-Clause',10
+         dc.b     'SNL Device driver V2.41 - BSD-2-Clause',10
          dc.b     'Copyright 2026 Steve Jennen',10
 ban_end  equ      *
          dc.b     0                         ; word alignment
@@ -502,7 +502,13 @@ op_valid moveq    #0,d6
          move.w   fs_fname(a5),d6
          bne      op_nlen
          cmpi.b   #io.dir,snl_mode(a5)
-         bne      op_bn
+         beq      op_nlen
+; Programs may test a destination root using ordinary or shared OPEN.
+; Normalize these to directory snapshots; never create/overwrite/delete roots.
+         cmpi.b   #io.share,snl_mode(a5)
+         bhi      op_bn
+         move.b   #io.dir,snl_mode(a5)
+         move.b   #io.dir,fs_acces(a5)
 op_nlen  cmpi.w   #fs.nmlen,d6
          bhi      op_bn
          moveq    #0,d5
@@ -914,8 +920,7 @@ io_xerr  move.l   a4,a1
          bra      io_ret
 io_headr moveq    #0,d5
          move.w   d2,d5
-         cmpi.w   #14,d5
-         bcs      io_ov
+; Older applications such as QED request only the four-byte file length.
          cmpi.w   #64,d5
          bls      io_hlen
          moveq    #64,d5
@@ -934,10 +939,11 @@ io_hlen  moveq    #$15,d1
          bne      io_herr
          move.l   a7,a2
          move.l   d5,d6
+         beq      io_hdone                  ; zero length must not enter copy loop
 io_hcopy move.b   (a2)+,(a1)+
          subq.w   #1,d6
          bne      io_hcopy
-         adda.w   #64,a7
+io_hdone adda.w   #64,a7
          move.l   d5,d1
          bra      io_ok
 io_herr  adda.w   #64,a7

@@ -1,8 +1,9 @@
-# V2.39: QIMSI Gold USB under Minerva4Q68
+# V2.41: QIMSI Gold USB under Minerva4Q68
 
-The source and supplied `bin/snldriver239_bin` are V2.39. The 5,296-byte
-binary was assembled and hardware-tested by the user. No daemon protocol or configuration change is
-required. The separately tested daemon shutdown logging fix remains compatible.
+The source and supplied `bin/snldriver241_bin` are V2.41. The binary is
+5,314 bytes. Minerva-specific hardware results below identify the versions
+actually tested; V2.41 Minerva regression results have not yet been reported.
+No daemon protocol or configuration change is required. The separately tested daemon shutdown logging fix remains compatible.
 V2.37 passed installation/DIR, channel diagnostic revision 5, binary round
 trip, and launching the game with manually configured USB buffers. V2.38
 automates that configuration; its Minerva recovery, channel and binary
@@ -12,7 +13,7 @@ tests passed.
 
 QIMSI Gold running Jan Bredenbeek's Minerva4Q68, based on Minerva 1.98,
 with its native SER2 USB driver (Minerva4Q68 v1.80 or newer and QIMSI Gold
-firmware v1.20 or newer). V2.39 automatically configures the equivalent of
+firmware v1.20 or newer). V2.41 automatically configures the equivalent of
 `SER_BUFF 2,0,4096` before opening SER2. No BASIC setup command is needed.
 
 The default zero-buffer USB receive path hung both a native BASIC probe and
@@ -95,20 +96,20 @@ Talent assembly and hardware validation.
 ## Build and hardware test
 
 1. Assemble the updated self-contained `SNLdriver_asm` using Talent/Quanta
-   2.02. Save the binary separately as `snldriver239_bin`. Do not reuse the
+   2.02. Save the binary separately as `snldriver241_bin`. Do not reuse the
    fixed 5,100-byte reservation: the new source is larger. Reserve memory
    according to the actual assembled file length, for example with TK2:
 
    ```basic
-   base=RESPR(FLEN("win1_snldriver239_bin")+14)
-   LBYTES win1_snldriver239_bin,base
+   base=RESPR(FLEN("win1_snldriver241_bin")+14)
+   LBYTES win1_snldriver241_bin,base
    CALL base
    ```
 
    Enter Minerva4Q68 from a fresh boot and omit the manual SER_BUFF command
-   when testing V2.39. Use RESPR(6000) if TK2/FLEN is not available, checking
+   when testing V2.41. Use RESPR(6000) if TK2/FLEN is not available, checking
    the assembled size fits. Load TK2 v2.36 for
-   the supplied BASIC diagnostic programs. Expect the V2.39 banner, with
+   the supplied BASIC diagnostic programs. Expect the V2.41 banner, with
    neither the ROM-task error nor an installation error. Use the same
    `/dev/ttyACM0` daemon settings used for QIMSI/SMSQ/E, with rtscts false.
 

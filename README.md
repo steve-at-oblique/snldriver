@@ -5,8 +5,8 @@ another computer over serial or USB serial. Use familiar QL commands while
 the host's Python daemon handles storage. Files are immediately available
 from both computers, without copying them into an SD-card container.
 
-The current release is **v2.39**. The supplied
-[snldriver239_bin](bin/snldriver239_bin) is 5,296 bytes.
+The current release is **v2.41**. The supplied
+[snldriver241_bin](bin/snldriver241_bin) is 5,314 bytes.
 
 ## Features
 
@@ -15,10 +15,12 @@ The current release is **v2.39**. The supplied
   assembly with include files. Each channel has its own 512-byte buffer.
 - Bulk reads and writes, read-ahead caching and batched request headers.
 - Level-2 subdirectories, directory creation, directory listings and prefix
-  filtering, such as `DIR snl6_s`.
+  filtering, such as `DIR snl6_s`. Ordinary OPEN on a drive root is supported
+  for applications that check their destination directory.
 - Rename and truncate.
-- QDOS file headers, file dates/timestamps, file-version query/set and
-  extended medium information. QL Unzip can restore archived file dates.
+- QDOS file headers, including short header reads used by older applications,
+  file dates/timestamps, file-version query/set and extended medium information.
+  QL Unzip can restore archived file dates.
 - Case-insensitive filename lookup that preserves the stored spelling.
 - Up to eight drive mappings, each pointing to a host folder. Mounted
   network shares can be used just like local folders.
@@ -31,9 +33,11 @@ The QL can load its monitor and assembler through SNL, assemble the SNL
 source, and save the resulting binary directly onto the host or a shared
 network folder.
 
-Measured QIMSI Gold USB throughput is approximately **128 KiB/s writing**
-and **85.3 KiB/s reading**. See [throughput measurements](docs/THROUGHPUT.md)
-for the benchmark conditions and detailed results.
+Measured QIMSI Gold USB throughput reached **512 KiB/s writing** and
+**131.3 KiB/s reading** under Minerva4Q68 using direct transmission. Earlier
+SMSQ/E measurements were **128 KiB/s writing** and **85.3 KiB/s reading**.
+See [throughput measurements](docs/THROUGHPUT.md) for the tested versions,
+benchmark conditions and detailed results.
 
 ## Supported systems
 
@@ -162,7 +166,7 @@ Load the supplied binary into reserved memory and install it with CALL:
 
 ```basic
 base=RESPR(6000)
-LBYTES win1_snldriver239_bin,base
+LBYTES win1_snldriver241_bin,base
 CALL base
 ```
 
@@ -170,7 +174,7 @@ Substitute the device where you stored the binary. These lines can also go
 in your SuperBASIC BOOT program. With Toolkit II, you can instead use:
 
 ```basic
-LRESPR win1_snldriver239_bin
+LRESPR win1_snldriver241_bin
 ```
 
 For direct serial delivery of the binary, see the

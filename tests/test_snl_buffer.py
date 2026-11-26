@@ -1299,7 +1299,7 @@ class BufferTests(unittest.TestCase):
         self.assertEqual(cpu.field("snl_dead", width=1), 255)
 
     def test_bulk_header_drains_64_bytes_for_short_or_full_caller_buffer(self):
-        for count in (14, 64):
+        for count in (0, 1, 4, 13, 14, 63, 64, 65, 65535):
             with self.subTest(count=count):
                 cpu = self.cpu(b"abc")
                 expected = self.session.read_header()
@@ -1307,17 +1307,20 @@ class BufferTests(unittest.TestCase):
                 cpu.reg.update(d2=count, a1=0x10000)
                 cpu.mem[0x10000:0x10041] = b"Z" * 65
                 self.assertEqual(cpu.run("io_headr")[0], 0)
-                self.assertEqual(cpu.reg["d1"], count)
-                self.assertEqual(cpu.reg["a1"], 0x10000 + count)
-                self.assertEqual(cpu.mem[0x10000:0x10000 + count], expected[:count])
-                self.assertEqual(cpu.mem[0x10000 + count], ord("Z"))
+                copied = min(count, 64)
+                self.assertEqual(cpu.reg["d1"], copied)
+                self.assertEqual(cpu.reg["a1"], 0x10000 + copied)
+                self.assertEqual(cpu.mem[0x10000:0x10000 + copied], expected[:copied])
+                self.assertEqual(cpu.mem[0x10000 + copied], ord("Z"))
                 self.assertFalse(cpu.reply)
                 self.assertEqual(cpu.rom_calls, [64, 54, 44, 34, 24, 14, 4])
+                self.assertEqual(cpu.field("fs_nblok"), 0)
+                self.assertEqual(cpu.transfer(3), (0, b"abc"))
 
     def test_bulk_header_failure_does_not_publish_partial_header(self):
         cpu = self.cpu(b"abc")
         cpu.truncate_reply = 11
-        cpu.reg.update(d2=14, a1=0x10000)
+        cpu.reg.update(d2=4, a1=0x10000)
         cpu.mem[0x10000:0x1000E] = b"Z" * 14
         self.assertEqual(cpu.run("io_headr")[0], -13)
         self.assertEqual(cpu.reg["d1"], 0)
@@ -1533,11 +1536,29 @@ class BufferTests(unittest.TestCase):
         self.assertEqual(cpu.reg["a1"], 0x10000)
         self.assertEqual(cpu.mem[0x10000:0x1000A], b"Z" * 10)
 
-    def test_driver_rejects_empty_name_for_regular_file(self):
-        cpu = self.cpu(b"keep")
-        self.session.close()
-        self.assertEqual(self.directory_request(cpu, 1, b""), -12)
-        self.assertFalse(cpu.requests)
+    def test_driver_ordinary_root_opens_use_directory_snapshots(self):
+        for mode in (0, 1):
+            with self.subTest(mode=mode):
+                cpu = self.cpu(b"keep")
+                self.session.close()
+                self.assertEqual(self.directory_request(cpu, mode, b""), 0)
+                self.assertEqual(cpu.requests[-1], b"\x11\x01\x04\x00")
+                self.assertEqual(cpu.field("snl_mode", width=1), 4)
+                self.assertEqual(cpu.field("fs_acces", width=1), 4)
+                code, record = cpu.transfer(64)
+                self.assertEqual(code, 0)
+                self.assertEqual(record[16:24], b"test_bas")
+                self.assertEqual(cpu.transfer(1, action=1, data=b"x")[0], -20)
+                self.assertEqual((self.root / "test_bas").read_bytes(), b"keep")
+
+    def test_driver_root_create_overwrite_and_delete_are_rejected(self):
+        for mode in (2, 3, 255):
+            with self.subTest(mode=mode):
+                cpu = self.cpu(b"keep")
+                self.session.close()
+                self.assertEqual(self.directory_request(cpu, mode, b""), -12)
+                self.assertFalse(cpu.requests)
+                self.assertEqual((self.root / "test_bas").read_bytes(), b"keep")
 
     def test_bad_count_or_successful_short_reply_is_rejected(self):
         for reply in (b"\x00\x02\x01", b"\x00\x00\x01x"):
