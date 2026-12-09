@@ -273,3 +273,7 @@ material is under `reference/`.
 
 Local drive contents, Python caches and optional `build/`/`dist/` staging
 folders are ignored by Git.
+
+## Related Projects
+
+Interested in more software for the Sinclair QL? Visit my [GitHub profile](https://github.com/steve-at-oblique) for a collection of my other QL projects.
