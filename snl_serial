@@ -122,10 +122,14 @@ def error_code(exc):
     return TE
 
 
+def qdos_timestamp(local_time):
+    """Encode a host-local wall time as unsigned QDOS seconds since 1961."""
+    seconds = int((local_time - datetime.datetime(1961, 1, 1)).total_seconds())
+    return max(0, min(0xFFFFFFFE, seconds))
+
+
 def qdos_now():
-    """Host local wall time as unsigned seconds since 1961 (no Linux mtime)."""
-    return max(0, min(0xFFFFFFFE, int((datetime.datetime.now()
-               - datetime.datetime(1961, 1, 1)).total_seconds())))
+    return qdos_timestamp(datetime.datetime.now())
 
 
 class Session:
@@ -300,7 +304,8 @@ class Session:
         f = path.open({0: "r+b", 1: "rb", 2: "x+b", 3: "w+b"}[mode], buffering=0)
         base = 0
         try:
-            size = os.fstat(f.fileno()).st_size
+            file_stat = os.fstat(f.fileno())
+            size = file_stat.st_size
             if mode in (0, 1):
                 prefix = f.read(44)
                 if prefix.startswith(EMULATOR_MAGIC):
@@ -328,6 +333,14 @@ class Session:
                             header[52:64] = raw[52:64]
                         else:
                             header[:] = raw
+                else:
+                    mtime = file_stat.st_mtime_ns // 1_000_000_000
+                    try:
+                        local_mtime = datetime.datetime.fromtimestamp(mtime)
+                    except (OverflowError, OSError, ValueError):
+                        pass  # Leave the date unset if the host cannot convert it.
+                    else:
+                        struct.pack_into(">I", header, 52, qdos_timestamp(local_mtime))
             size -= base
             if size > MAX_FILE:
                 raise QDOSError(-4)
