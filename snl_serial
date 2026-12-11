@@ -132,6 +132,93 @@ def qdos_now():
     return qdos_timestamp(datetime.datetime.now())
 
 
+class MdvImage:
+    """Read QLAY cartridge images in logical file and block order."""
+    SECTOR_SIZE = 686
+    SECTOR_COUNT = 255
+    IMAGE_SIZE = SECTOR_SIZE * SECTOR_COUNT
+
+    @classmethod
+    def load(cls, path):
+        if (not path.name.lower().endswith((".mdv", "_mdv"))
+                or path.is_symlink() or not path.is_file()):
+            return None
+        try:
+            with path.open("rb") as stream:
+                if os.fstat(stream.fileno()).st_size != cls.IMAGE_SIZE:
+                    return None
+                data = stream.read(cls.IMAGE_SIZE + 1)
+            return cls(data)
+        except (FileNotFoundError, IsADirectoryError, ValueError):
+            return None
+
+    def __init__(self, data):
+        if len(data) != self.IMAGE_SIZE:
+            raise ValueError("Wrong MDV image size")
+        sectors = {}
+        for offset in range(0, len(data), self.SECTOR_SIZE):
+            sector = data[offset:offset + self.SECTOR_SIZE]
+            if sector[10:13] != b"\xff\xff\xff":
+                continue  # Bad sectors can be left blank.
+            number = sector[13]
+            if number >= self.SECTOR_COUNT or number in sectors:
+                raise ValueError("Invalid MDV sector number")
+            sectors[number] = sector
+        map_sector = sectors.get(0)
+        if map_sector is None or map_sector[52:54] not in (b"\xf8\x00", b"\x80\x00"):
+            raise ValueError("Missing MDV sector map")
+        # The map payload assigns each physical sector to a file and block.
+        self.label = map_sector[14:24]
+        self.free = 0
+        self.total = 1  # Sector zero is reserved for the map.
+        files = {}
+        for number in range(1, self.SECTOR_COUNT):
+            file_number, block_number = map_sector[52 + number * 2:54 + number * 2]
+            if file_number == 0xfd:
+                self.free += 1
+                self.total += 1
+            if file_number > 0xf0:
+                continue
+            sector = sectors.get(number)
+            if sector is None or sector[40:42] != bytes((file_number, block_number)):
+                raise ValueError("MDV map and block header disagree")
+            blocks = files.setdefault(file_number, {})
+            if block_number in blocks:
+                raise ValueError("Duplicate MDV file block")
+            blocks[block_number] = sector[52:564]
+            self.total += 1
+
+        def read_file(number):
+            blocks = files.get(number, {})
+            first = blocks.get(0, b"")
+            length = int.from_bytes(first[:4], "big")
+            block_count = (length + 511) // 512
+            if length < 64 or block_count > len(blocks):
+                raise ValueError("Invalid MDV file length")
+            try:
+                return b"".join(blocks[index] for index in range(block_count))[:length]
+            except KeyError as exc:
+                raise ValueError("Missing MDV file block") from exc
+
+        directory = read_file(0)
+        if len(directory) % 64:
+            raise ValueError("Invalid MDV directory length")
+        self.files = {}
+        for offset in range(64, len(directory), 64):
+            entry = directory[offset:offset + 64]
+            name_length = int.from_bytes(entry[14:16], "big")
+            if not name_length:
+                continue  # Deleted directory slot.
+            if name_length > 36:
+                raise ValueError("Invalid MDV filename length")
+            name = entry[16:16 + name_length]
+            if name.lower() in self.files:
+                raise ValueError("Ambiguous MDV filename")
+            content = read_file(offset // 64)
+            # The directory copy can omit executable type and data space.
+            self.files[name.lower()] = (name, content[:64], content[64:])
+
+
 class Session:
     """One file per connection; translate emulator wrappers to QDOS metadata."""
     def __init__(self, drives):
@@ -146,11 +233,13 @@ class Session:
         self.modified = False
         self.date_fixed = False
         self.version_fixed = False
+        self.image_medium = None
+        self.image_member = b""
 
     def require_file(self, writing=False):
         if self.file is None:
             raise QDOSError(-6)
-        if writing and self.mode in (1, 4):
+        if writing and (self.mode in (1, 4) or self.image_medium is not None):
             raise QDOSError(RO)
 
     def meta_path(self):
@@ -158,6 +247,8 @@ class Session:
 
     def save_header(self):
         self.require_file()
+        if self.image_medium is not None:
+            raise QDOSError(RO)
         dest = self.meta_path()
         dest.parent.mkdir(exist_ok=True)
         # Keep metadata inside the drive even if an administrator placed a symlink.
@@ -200,7 +291,16 @@ class Session:
             raise QDOSError(BN)
         return matches[0] if matches else None
 
-    def resolve_name(self, drive, name):
+    def resolve_name(self, drive, name, images=None):
+        """Return the host path, optional cartridge, and cartridge member name."""
+        if images is None:
+            images = {}
+
+        def image_for(path):
+            if path not in images:
+                images[path] = MdvImage.load(path)
+            return images[path]
+
         text = self.validate_name(name)
         parent = self.drive_root(drive)
         while True:
@@ -208,36 +308,34 @@ class Session:
             # Exact flat names win, preserving existing underscore filenames.
             exact = self.match_entry(parent, text)
             if exact is not None:
-                return exact
+                return exact, image_for(exact), b""
             # A trailing underscore may name a directory rather than a file.
             if text.endswith("_"):
                 exact = self.match_entry(parent, text[:-1])
-                if exact is not None and exact.is_dir():
-                    return exact
+                if exact is not None:
+                    image = image_for(exact)
+                    if exact.is_dir() or image is not None:
+                        return exact, image, b""
             # Longest existing directory prefix wins; never split every '_'.
             prefixes = [p for p in parent.iterdir()
                         if p.name.isascii() and not p.name.startswith(".")
                         and text.lower().startswith(p.name.lower() + "_")
-                        and p.is_dir() and not p.is_symlink()]
-            if not prefixes:
-                return parent / text
-            chosen = max(prefixes, key=lambda p: len(p.name))
-            self.match_entry(parent, chosen.name)  # reject ambiguous case aliases
-            text = text[len(chosen.name) + 1:]
-            parent = chosen
+                        and not p.is_symlink()]
+            for chosen in sorted(prefixes, key=lambda p: len(p.name), reverse=True):
+                image = image_for(chosen)
+                if not chosen.is_dir() and image is None:
+                    continue
+                self.match_entry(parent, chosen.name)  # reject ambiguous case aliases
+                text = text[len(chosen.name) + 1:]
+                if image is not None:
+                    return chosen, image, text.encode("ascii")
+                parent = chosen
+                break
+            else:
+                return parent / text, None, b""
 
     def qdos_name(self, drive, path):
         return "_".join(path.relative_to(self.drive_root(drive)).parts).encode("ascii")
-
-    def directory_scope(self, drive, name):
-        self.validate_name(name, empty=True)
-        root = self.drive_root(drive)
-        if not name:
-            return root, ""
-        path = self.resolve_name(drive, name)
-        if path.is_dir():
-            return path, ""
-        return path.parent, path.name
 
     def directory_header(self, drive, path):
         header = bytearray(64)
@@ -254,10 +352,12 @@ class Session:
         header[14:52] = struct.pack(">H", len(name)) + name.ljust(36, b"\x00")
         return header
 
-    def delete(self, drive, name):
+    def delete(self, drive, name, target=None):
         if self.file is not None:
             raise QDOSError(IU)
-        path = self.resolve_name(drive, name)
+        path, image, _ = target or self.resolve_name(drive, name)
+        if image is not None:
+            raise QDOSError(RO)
         if path.is_symlink():
             raise QDOSError(BN)
         if not path.exists():
@@ -282,17 +382,22 @@ class Session:
             path.unlink()
         meta.unlink(missing_ok=True)
 
-    def open(self, drive, mode, name):
-        if mode == 4:
-            return self.open_directory(drive, name)
-        if mode not in (0, 1, 2, 3):
+    def open(self, drive, mode, name, target=None):
+        if mode not in (0, 1, 2, 3, 4):
             raise QDOSError(NI)
-        path = self.resolve_name(drive, name)
+        self.validate_name(name, empty=mode == 4)
+        if target is None:
+            target = self.resolve_name(drive, name) if name else (self.drive_root(drive), None, b"")
+        path, image, member = target
+        if image is not None:
+            return self.open_image(drive, mode, path, image, member)
+        if mode == 4:
+            return self.open_directory(drive, name, path)
         root = path.parent
         if path.is_dir():
             if mode in (2, 3):
                 raise QDOSError(EX)
-            return self.open_directory(drive, name)
+            return self.open_directory(drive, name, path)
         if mode == 2 and path.exists():
             raise QDOSError(EX)
         # A new OPEN recovers a stale session after a QL-side port close/reopen.
@@ -364,8 +469,51 @@ class Session:
             raise
         return size
 
-    def open_directory(self, drive, name):
-        folder, prefix = self.directory_scope(drive, name)
+    def open_image(self, drive, mode, path, image, member):
+        if mode in (2, 3):
+            raise QDOSError(RO)
+        self.validate_name(member, empty=True)
+        logical = self.qdos_name(drive, path)
+        if mode == 4 or not member:
+            mode = 4
+            records = bytearray()
+            known_images = {path: image}
+            for key, (name, raw_header, payload) in image.files.items():
+                if not key.startswith(member.lower()):
+                    continue
+                full_name = logical + b"_" + name
+                try:
+                    self.validate_name(name)
+                    resolved, _, leaf = self.resolve_name(drive, full_name, known_images)
+                except (ValueError, QDOSError):
+                    continue  # This member cannot be addressed through SNL.
+                if resolved == path and leaf.lower() == key:
+                    record = bytearray(raw_header)
+                    struct.pack_into(">I", record, 0, len(payload) + 64)
+                    record[14:52] = struct.pack(">H", len(full_name)) + full_name.ljust(36, b"\x00")
+                    records.extend(record)
+            header, data = bytearray(64), records
+            header[5] = 255
+        else:
+            entry = image.files.get(member.lower())
+            if entry is None:
+                raise QDOSError(NF)
+            name, raw_header, data = entry
+            logical += b"_" + name
+            header = bytearray(raw_header)
+        self.close()
+        self.file = io.BytesIO(data)
+        self.path, self.name, self.mode = path, logical, mode
+        self.drive = str(drive)
+        self.header = header
+        self.payload_base = 0
+        self.modified = self.date_fixed = self.version_fixed = False
+        self.image_medium = (image.free, image.total, image.label)
+        self.image_member = member.lower() if mode != 4 else b""
+        return len(data)
+
+    def open_directory(self, drive, name, path):
+        folder, prefix = (path, "") if path.is_dir() else (path.parent, path.name)
         self.close()
         records = bytearray()
         seen = set()
@@ -387,12 +535,17 @@ class Session:
                     header = self.directory_header(drive, path)
                     size = 0
                 else:
-                    if reader.resolve_name(drive, logical) != path:
+                    target = reader.resolve_name(drive, logical)
+                    if target[0] != path:
                         raise QDOSError(BN)
-                    reader.open(drive, 1, logical)
-                    header = bytearray(reader.read_header())
-                    size = reader.file_size()
-                    reader.close()
+                    if target[1] is not None:
+                        header = self.directory_header(drive, path)
+                        size = 0
+                    else:
+                        reader.open(drive, 1, logical, target)
+                        header = bytearray(reader.read_header())
+                        size = reader.file_size()
+                        reader.close()
                 header[:4] = struct.pack(">I", size + 64)
                 records.extend(header)
                 if len(records) > MAX_FILE:
@@ -409,12 +562,14 @@ class Session:
         return len(records)
 
     def file_size(self):
-        if self.mode == 4:
+        if self.mode == 4 or self.image_medium is not None:
             return self.file.getbuffer().nbytes
         return os.fstat(self.file.fileno()).st_size - self.payload_base
 
     def medium_info(self):
         self.require_file()
+        if self.image_medium is not None:
+            return struct.pack(">HH10s", *self.image_medium)
         root = self.path if self.mode == 4 else self.path.parent
         usage = shutil.disk_usage(root)
         # Stock DIR prints these 16-bit counts as signed decimal words.
@@ -470,7 +625,9 @@ class Session:
                 or full_name[3:4] != self.drive.encode("ascii")):
             raise QDOSError(BN)
         name = full_name[5:]
-        matched = self.resolve_name(self.drive, name)
+        matched, image, _ = self.resolve_name(self.drive, name)
+        if image is not None:
+            raise QDOSError(RO)
         old = self.path
         if old.is_symlink() or matched.is_symlink():
             raise QDOSError(BN)
@@ -534,7 +691,8 @@ class Session:
                 continue
             suffix = entry.name[len(prefix):]
             if (not suffix or suffix.startswith(".") or not suffix.isascii()
-                    or entry.is_symlink() or not (entry.is_file() or entry.is_dir())):
+                    or entry.is_symlink() or not (entry.is_file() or entry.is_dir())
+                    or MdvImage.load(entry) is not None):
                 raise QDOSError(BN)
             if suffix.lower() in seen:
                 raise QDOSError(BN)
@@ -569,7 +727,7 @@ class Session:
                 old_meta.rename(new_meta)
                 moved.append((old_meta, new_meta))
             # Reopen as the directory channel required by IOF.MKDR.
-            return self.open_directory(self.drive, self.qdos_name(self.drive, dest))
+            return self.open_directory(self.drive, self.qdos_name(self.drive, dest), dest)
         except Exception:
             if self.file is not None:
                 self.file.close()
@@ -643,18 +801,22 @@ class Session:
         self.require_file()
         if key != 0:
             raise QDOSError(BP)
-        usage = shutil.disk_usage(self.path if self.mode == 4 else self.path.parent)
         info = bytearray(64)
-        label = ("SNL" + self.drive).encode("ascii")[:20]
+        if self.image_medium is None:
+            usage = shutil.disk_usage(self.path if self.mode == 4 else self.path.parent)
+            total = min(usage.total // 512, 0xFFFFFFFF)
+            free = min(usage.free // 512, 0xFFFFFFFF)
+            label = ("SNL" + self.drive).encode("ascii")[:20]
+        else:
+            free, total, label = self.image_medium
+            label = label.rstrip(b" \x00")
         info[:2] = struct.pack(">H", len(label))
         info[2:2 + len(label)] = label
         info[22:27] = b"\x00\x03SNL"
         info[28] = int(self.drive)
         # A shared file channel does not make the medium read-only.
-        info[29] = 0 if os.access(self.drives[self.drive], os.W_OK) else 1
-        struct.pack_into(">HIII", info, 30, 512,
-                         min(usage.total // 512, 0xFFFFFFFF),
-                         min(usage.free // 512, 0xFFFFFFFF), 64)
+        info[29] = int(self.image_medium is not None or not os.access(self.drives[self.drive], os.W_OK))
+        struct.pack_into(">HIII", info, 30, 512, total, free, 64)
         info[44] = 1  # QDOS logical file/header format
         info[47] = 2  # host disk
         info[49:64] = b"\xff" * 15
@@ -662,7 +824,7 @@ class Session:
 
     def flush(self):
         self.require_file()
-        if self.mode not in (1, 4):
+        if self.mode not in (1, 4) and self.image_medium is None:
             if self.modified:
                 old = self.header[:]
                 if not self.date_fixed:
@@ -686,6 +848,8 @@ class Session:
             finally:
                 self.file.close()
                 self.file = None
+                self.image_medium = None
+                self.image_member = b""
 
 
 class PacketPort:
@@ -721,16 +885,21 @@ class SessionPool:
 
     def open(self, drive, mode, name):
         session = Session(self.drives)
-        path = session.resolve_name(drive, name) if name else session.drive_root(drive)
-        # Directory snapshots coexist with file operations; ordinary files
-        # permit multiple shared readers but no conflicting exclusive opens.
-        if not path.is_dir() and mode != 4:
+        target = session.resolve_name(drive, name) if name else (session.drive_root(drive), None, b"")
+        path, image, member = target
+        # Directory snapshots coexist with file operations. Each file or image
+        # member permits multiple shared readers or one exclusive channel.
+        if mode != 4 and not path.is_dir() and (image is None or (member and mode in (0, 1))):
             for opened in self.sessions.values():
-                if opened.path == path and not (opened.mode == 1 and mode == 1):
+                if opened.path != path:
+                    continue
+                if image is not None and opened.image_member != member.lower():
+                    continue
+                if not (opened.mode == 1 and mode == 1):
                     raise QDOSError(IU)
         if self.next_handle > 0xFFFFFFFF:
             raise QDOSError(-3)
-        size = session.open(drive, mode, name)
+        size = session.open(drive, mode, name, target)
         handle = self.next_handle
         self.next_handle += 1  # never reuse handles during this daemon run
         self.sessions[handle] = session
@@ -775,10 +944,11 @@ class SessionPool:
 
     def delete(self, drive, name):
         scratch = Session(self.drives)
-        path = scratch.resolve_name(drive, name)
-        if any(opened.path == path for opened in self.sessions.values()):
+        target = scratch.resolve_name(drive, name)
+        path, image, _ = target
+        if image is None and any(opened.path == path for opened in self.sessions.values()):
             raise QDOSError(IU)
-        scratch.delete(drive, name)
+        scratch.delete(drive, name, target)
 
     def check_directory_conversion(self, session):
         leaf = session.path.name
