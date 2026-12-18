@@ -11,6 +11,30 @@ You need the [SNL driver](bin/snldriver2_5_0_bin) on the QL and the
 (the host). SNL uses SER2. SER1 remains available for a keyboard or
 another serial device.
 
+## Faster transfers on the USB version of QIMSI Gold
+
+**USB acceleration requires a QIMSI Gold with built-in USB serial support
+on SER2.** Some QIMSI Gold models lack this feature. The USB setup
+instructions and performance figures apply only to USB-equipped models.
+
+On the USB version running stock SMSQ/E 3.43, SNL enables acceleration
+automatically. In our tests, the QL read files **5.7 times as fast** and
+wrote them **4.1 times as fast** as it did using standard SER2 I/O.
+Reading 10 MiB took 21 seconds instead of two minutes. Writing the same
+amount took 19 seconds instead of 78. No extra commands are needed.
+
+The same driver works on all three configurations below.
+
+| Your QL | What to expect |
+|---|---|
+| QIMSI Gold (USB version) with SMSQ/E 3.43 | About 488 KiB/s reading and 539 KiB/s writing with full acceleration. |
+| QIMSI Gold (USB version) with Minerva4Q68 | About 140 KiB/s reading and 602 KiB/s writing. SNL sets up the receive buffer automatically. |
+| Original 128K Sinclair QL with QDOS | Uses the built-in SER2 port at 9600 baud. A USB-to-serial adapter on the host does not increase the QL’s serial speed. |
+
+The USB speeds in the table are medians from three runs with a Linux
+Mint host. Each run wrote and read 256 KiB 40 times. Speeds can vary
+with the host and storage, especially on network shares.
+
 **Upgrading from 2.41?** Keep your existing `snl_config.json`. Stop the
 old daemon and start `snl_serial_w2k` from the same folder. Reset the QL
 and [load the new driver](#2-install-the-ql-driver). Update your BOOT
@@ -25,13 +49,14 @@ support is experimental, especially when renaming open files. Open a terminal in
 | QL connection | Configuration to copy | Linux port example | RTS/CTS |
 |---|---|---|---|
 | Original 128K QL with QDOS, SER2 and a USB-to-serial adapter | [snl_configUSB0.json](snl_configUSB0.json) | `/dev/ttyUSB0` | On |
-| QIMSI Gold with SMSQ/E or Minerva4Q68 over USB | [snl_configACM0.json](snl_configACM0.json) | `/dev/ttyACM0` | Off |
+| QIMSI Gold (USB version) with SMSQ/E or Minerva4Q68 | [snl_configACM0.json](snl_configACM0.json) | `/dev/ttyACM0` | Off |
 
 For the original QL, use a cable with hardware handshaking and set both
-ends to 9600 baud, eight data bits, no parity and two stop bits. For
-QIMSI Gold, leave the USB settings in the example file unchanged apart
-from the port name. Minerva4Q68 requires native SER2 USB support and
-QIMSI Gold firmware v1.20 or later.
+ends to 9600 baud, eight data bits, no parity and two stop bits.
+
+For the USB version of QIMSI Gold, leave the USB settings in the example
+file unchanged apart from the port name. Minerva4Q68 requires native SER2
+USB support and QIMSI Gold firmware v1.20 or later.
 
 ### Configure the drives
 
@@ -258,7 +283,7 @@ convert its format. The 36-character QDOS limit includes the image name,
 the separating underscore and the filename inside the image. Shorten the
 image name or map a WIN image directly to a drive to make more room.
 
-**The QIMSI Gold banner says `SNL SER2 unrecognised build - native I/O`**
+**On the USB version of QIMSI Gold, the banner says `SNL SER2 unrecognised build - native I/O`**
 
 SNL has selected the operating system's serial routines. You can use the
 drives normally, though transfers may be slower. On supported SMSQ/E 3.43
