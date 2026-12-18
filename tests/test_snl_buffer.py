@@ -3,7 +3,7 @@
 This small interpreter covers instructions used by snl_xfer/snl_read/
 snl_fill/snl_bget/snl_bput and the header reader. It checks algorithm/register/
 CCR behavior, not instruction encoding, ROM compatibility or serial IRQ timing.
-Talent assembly and QL testing remain required. Small wire helpers stand in
+vasm assembly and QL testing remain required. Small wire helpers stand in
 for serial delivery. String I/O and the clock are stubbed at their boundaries,
 with register clobbering, partial
 batches and errors. The driver routines execute from SNLdriver_asm.
@@ -31,6 +31,7 @@ class CacheCPU:
         self.allocated = set()
         self.freed = []
         self.alloc_error = 0
+        self.alloc_limit = None
         self.reg = {f"{prefix}{i}": 0 for prefix in "da" for i in range(8)}
         self.mem = bytearray(0x40000)
         self.symbols = {}
@@ -55,6 +56,9 @@ class CacheCPU:
             if not line:
                 continue
             if not line[0].isspace():
+                if line.endswith(":"):
+                    self.labels[line[:-1].lower()] = len(self.code)
+                    continue
                 label, line = line.split(None, 1)
                 self.labels[label.lower()] = len(self.code)
             fields = line.strip().lower().split(None, 1)
@@ -120,6 +124,10 @@ class CacheCPU:
     def address(self, operand, width, update=True):
         m = re.fullmatch(r"(-)?([\w.$+-]*)\((a[0-7])\)(\+)?", operand)
         if not m:
+            if operand.endswith("(pc)"):
+                return self.labels[operand[:-4]]
+            if operand.endswith(".w"):
+                operand = operand[:-2]
             if re.fullmatch(r"\$[0-9a-f]+|[0-9]+", operand):
                 return self.number(operand)
             if operand in self.labels:
@@ -359,7 +367,7 @@ class CacheCPU:
             op, size, args = self.code[pc]
             self.steps += 1
             pc += 1
-            width = {"b": 1, "w": 2, "l": 4}[size]
+            width = {"b": 1, "w": 2, "l": 4, "s": 1}[size]
             if op == "rts":
                 pc = self.get("(a7)+", 4)
             elif op == "rte":
@@ -412,6 +420,10 @@ class CacheCPU:
                 if call == 0x13:
                     self.reg["d1"] = int(self.clock)
                     self.clock += self.clock_step
+                elif call == 0x18 and self.alloc_limit is not None and self.reg["d1"] > self.alloc_limit:
+                    self.reg["d0"] = (-3) & 0xFFFFFFFF
+                    self.flags(self.reg["d0"], 4)
+                    continue
                 elif call == 0x18 and self.alloc_error:
                     self.reg["d0"] = self.alloc_error & 0xFFFFFFFF
                     self.flags(self.reg["d0"], 4)
@@ -469,7 +481,7 @@ class CacheCPU:
                 take = {"bra": True, "beq": self.z, "bne": not self.z,
                         "bcs": self.c, "bcc": not self.c, "bhi": not self.c and not self.z,
                         "bls": self.c or self.z, "bvs": self.v, "bmi": self.n,
-                        "bge": self.n == self.v, "blt": self.n != self.v}[op]
+                        "ble": self.z or self.n != self.v, "bge": self.n == self.v, "blt": self.n != self.v}[op]
                 if take:
                     if args[0] in ("io_ret", "io_ok", "snl_exit"):
                         if args[0] == "io_ok":
@@ -1339,6 +1351,185 @@ class BufferTests(unittest.TestCase):
         cpu.mem[0x1022] = 5  # sentinel: QDOS owns this count on OPEN/DELETE
         cpu.mem[0xA050:0xA054] = (0x800).to_bytes(4, "big")
         return cpu.run("op_main")[0]
+
+    def open_profile(self, profile=1, mode=0, payload=b"", standard=False, limit=None):
+        cpu = self.cpu(payload)
+        self.session.close()
+        if standard:
+            cpu.symbols["snl_large"] = 0
+        cpu.alloc_limit = limit
+        cpu.mem[0xA000 + cpu.symbols["profile_offset"]] = profile
+        self.assertEqual(self.directory_request(cpu, mode, b"" if mode == 4 else b"test_bas"), 0)
+        cpu.requests.clear()
+        cpu.tx_calls.clear()
+        return cpu
+
+    def direct_cpu(self):
+        cpu = self.open_profile()
+        cpu.put("$a064", 0xa00, 4)
+        cpu.put("$a068", 0x3000, 4)
+        cpu.put("$83c", 0x3000, 4)
+        cpu.put("$3050", 0x1c220, 4)
+        cpu.put("$82c", 0x4000, 4)
+        cpu.put("$307c", 0x4000, 4)
+        cpu.put("$1c228", 1, 1)
+        return cpu
+
+    def test_direct_fifo_partial_and_complete_writes(self):
+        cpu = self.direct_cpu()
+        payload = bytes(i % 251 for i in range(2048))
+        original_put = cpu.put
+        fifo = bytearray()
+
+        def put(operand, value, width):
+            if operand == "(a2)" and cpu.reg["a2"] == 0x1c220:
+                fifo.append(value)
+                cpu.transmit(bytes([value]))
+                if len(fifo) == 93:
+                    cpu.mem[0x1c228] = 0
+            original_put(operand, value, width)
+
+        cpu.put = put
+        original_get = cpu.get
+
+        def get(operand, width):
+            value = original_get(operand, width)
+            if operand == "tx_status(a2)":
+                cpu.mem[0x1c228] = 1
+            return value
+
+        cpu.get = get
+        with patch.object(snl, "MAX_BLOCK", 2048):
+            self.assertEqual(cpu.transfer(2048, 1, payload), (0, payload))
+        self.assertEqual(cpu.tx_calls, [])
+        self.assertEqual(bytes(fifo), cpu.wire_requests[-1])
+        self.assertEqual(fifo[12:], payload)
+        self.assertEqual(cpu.field("fs_nblok"), 2048)
+
+    def test_direct_send_falls_back_before_touching_fifo(self):
+        for addr in (0xa064, 0xa050, 0x83c, 0x81a, 0x81d, 0x81e, 0x820, 0x3050,
+                     0x308d, 0x3089, 0x82c, 0x307c, 0x4010, 0x4004, 0x4018):
+            with self.subTest(address=hex(addr)):
+                cpu = self.direct_cpu()
+                cpu.mem[addr] ^= 128 if addr == 0x4010 else 1
+                self.assertEqual(cpu.transfer(3, 1, b"abc"), (0, b"abc"))
+                self.assertEqual([size for _, size in cpu.tx_calls], [12, 3])
+                self.assertEqual(cpu.mem[0x1c220], 0)
+
+    def test_direct_send_fifo_never_ready(self):
+        cpu = self.direct_cpu()
+        cpu.mem[0x1c228] = 0
+        cpu.clock_step = 1
+        self.assertEqual(cpu.transfer(3, 1, b"abc"), (-13, b""))
+        self.assertFalse(cpu.tx_calls)
+        self.assertFalse(cpu.requests)
+        self.assertEqual(cpu.field("fs_nblok"), 0)
+
+    def test_bulk_profile_and_memory_fallback(self):
+        for profile, mode, standard, limit, size, write in (
+                (1, 0, False, None, 4096, 255), (1, 4, False, None, 512, 0),
+                (0, 0, False, None, 512, 0), (2, 0, False, None, 2048, 255),
+                (2, 4, False, None, 512, 0), (2, 0, True, None, 512, 0),
+                (2, 0, False, 512, 512, 255), (3, 0, False, None, 512, 0),
+                (1, 0, True, None, 512, 0), (1, 0, False, 512, 512, 255)):
+            with self.subTest(profile=profile, mode=mode, standard=standard, limit=limit):
+                cpu = self.open_profile(profile, mode, standard=standard, limit=limit)
+                self.assertEqual(cpu.alloc_next - 0x12000, size)
+                self.assertEqual(cpu.field("snl_wide", width=1), size // 256 if size > 512 else 0)
+                self.assertEqual(cpu.field("snl_wbig", width=1), write)
+
+    def test_minerva_usb_uses_2k_blocks_with_native_serial_calls(self):
+        for size in (511, 512, 513, 2047, 2048, 2049, 4095, 4096, 4097):
+            with self.subTest(size=size):
+                cpu = self.open_profile(profile=2)
+                payload = bytes(i % 251 for i in range(size))
+                blocks = [min(2048, size-i) for i in range(0, size, 2048)]
+                with patch.object(snl, "MAX_BLOCK", 2048):
+                    self.assertEqual(cpu.transfer(size, 1, payload), (0, payload))
+                    self.assertEqual([len(p)-7 for p in cpu.requests], blocks)
+                    cpu.field("fs_nblok", 0)
+                    self.assertEqual(cpu.transfer(size, address=0x10001), (0, payload))
+                self.assertEqual(cpu.read_lengths, [max(512, n) for n in blocks])
+                self.assertEqual(max(n for _, n in cpu.tx_calls), min(size, 512))
+                self.assertEqual(max(cpu.rom_calls), min(size, 512))
+
+    def test_minerva_legacy_daemon_and_line_read(self):
+        cpu = self.open_profile(profile=2, payload=b"line\n" + bytes(4096))
+        self.assertEqual(cpu.transfer(4096, 2), (0, b"line\n"))
+        cpu.field("fs_nblok", 512)
+        self.assertEqual(cpu.transfer(2048), (0, bytes(2048)))
+        self.assertEqual(cpu.read_lengths, [512, 2048] + [512] * 4)
+        self.assertEqual(cpu.field("snl_wide", width=1), 0)
+        self.assertEqual(cpu.field("snl_wbig", width=1), 255)
+
+    def test_qimsi_bulk_boundaries(self):
+        for size in (511, 512, 513, 2047, 2048, 2049, 3072, 4095, 4096, 4097):
+            with self.subTest(size=size):
+                cpu = self.open_profile()
+                data = bytes((i + i // 256) % 256 for i in range(size))
+                cpu.tx_limit = 4096
+                with patch.object(snl, "MAX_BLOCK", 2048):
+                    self.assertEqual(cpu.transfer(size, 1, data, 0x10001), (0, data))
+                self.assertEqual([len(p)-7 for p in cpu.requests],
+                                 [min(size-i, 2048) for i in range(0, size, 2048)])
+                self.assertLessEqual(max(n for _, n in cpu.tx_calls), 512)
+                cpu.field("fs_nblok", 0)
+                with patch.object(snl, "MAX_BLOCK", 4096):
+                    self.assertEqual(cpu.transfer(size, address=0x10001), (0, data))
+                self.assertEqual(cpu.read_lengths,
+                                 [max(512, min(size-i, 4096)) for i in range(0, size, 4096)])
+
+    def test_large_reply_is_drained_in_small_serial_batches(self):
+        payload = bytes(i % 251 for i in range(4096))
+        cpu = self.open_profile(payload=payload)
+        cpu.rom_limit = 4096
+        with patch.object(snl, "MAX_BLOCK", 4096):
+            self.assertEqual(cpu.transfer(4096), (0, payload))
+        self.assertEqual(cpu.read_lengths, [4096])
+        self.assertEqual(cpu.rom_calls, [512] * 8)
+        self.assertEqual(cpu.field("snl_rx", width=2), 4099)
+
+    def test_serial_batch_limit_checked_independently_of_reply_size(self):
+        cpu = self.open_profile(payload=bytes(4096))
+        cpu.rom_batches = [(513, 0)]
+        with patch.object(snl, "MAX_BLOCK", 4096):
+            self.assertEqual(cpu.transfer(4096), (-13, b""))
+        self.assertEqual(cpu.field("snl_len", width=2), 0)
+
+    def test_one_byte_short_large_reply_times_out_without_publishing(self):
+        cpu = self.open_profile(payload=bytes(4096))
+        cpu.truncate_reply = 4098
+        cpu.clock_step = 1
+        with patch.object(snl, "MAX_BLOCK", 4096):
+            self.assertEqual(cpu.transfer(4096), (-13, b""))
+        self.assertEqual(cpu.field("snl_rx", width=2), 4098)
+        self.assertEqual(cpu.field("snl_len", width=2), 0)
+        self.assertEqual(cpu.field("fs_nblok"), 0)
+
+    def test_large_line_request_keeps_small_window(self):
+        cpu = self.open_profile(payload=b"line\n")
+        self.assertEqual(cpu.transfer(4096, 2), (0, b"line\n"))
+        self.assertEqual(cpu.read_lengths, [512])
+
+    def test_legacy_daemon_retries_once_per_direction(self):
+        data = bytes(range(256)) * 9
+        cpu = self.open_profile()
+        self.assertEqual(cpu.transfer(len(data), 1, data), (0, data))
+        self.assertEqual([len(p)-7 for p in cpu.requests], [2048, 512, 512, 512, 512, 256])
+        self.assertEqual(cpu.field("snl_wbig", width=1), 0)
+        self.assertEqual(cpu.field("snl_wide", width=1), 16)
+        cpu.field("fs_nblok", 0)
+        self.assertEqual(cpu.transfer(len(data)), (0, data))
+        self.assertEqual(cpu.read_lengths, [2304] + [512] * 5)
+        self.assertEqual(cpu.field("snl_wide", width=1), 0)
+
+    def test_large_write_never_replays_uncertain_or_partial_ack(self):
+        for reply, status in ((b"\xf1\x00", -13), (b"\xf1\x00\x01", -15),
+                              (b"\xf5\x00\x00", -11), (b"", -13)):
+            cpu = self.open_profile()
+            cpu.reply_override = reply
+            self.assertEqual(cpu.transfer(2048, 1, bytes(2048))[0], status)
+            self.assertEqual(len(cpu.requests), 1)
 
     def test_driver_delete_uses_status_only_and_leaves_channel_unregistered(self):
         cpu = self.cpu(b"old")

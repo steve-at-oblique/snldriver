@@ -1,0 +1,50 @@
+10 REMark SNL throughput on stock QDOS, no Toolkit II
+20 REMark RESPR reserves this buffer until reset
+30 n=8192: reps=3
+35 IF n<256 OR n<>256*INT(n/256) THEN PRINT "Use whole 256-byte blocks": STOP
+40 INPUT "Fresh test filename (e.g. snl1_qbench_bin): ";f$
+50 p=RESPR(n+32)
+60 IF p=0 THEN PRINT "Not enough memory": STOP
+70 b=p+16
+80 FOR i=0 TO 15
+90   POKE p+i,165: POKE b+n+i,165
+100 END FOR i
+110 PRINT "Preparing byte pattern..."
+120 FOR j=0 TO n-1 STEP 256
+122   FOR i=0 TO 255
+124     POKE b+j+i,i
+126   END FOR i
+128 END FOR j
+130 PRINT "Creating ";f$;" (must be a new file)"
+140 SBYTES f$,b,n
+150 PRINT "Timing ";reps;" delete-and-save operations..."
+160 t=DATE
+170 FOR r=1 TO reps
+180   DELETE f$
+190   SBYTES f$,b,n
+200 END FOR r
+210 ws=DATE-t
+220 PRINT "Clearing payload..."
+230 FOR i=0 TO n-1: POKE b+i,90
+240 PRINT "Timing ";reps;" loads..."
+250 t=DATE
+260 FOR r=1 TO reps: LBYTES f$,b
+270 rs=DATE-t
+280 PRINT "Checking final payload and memory guards..."
+290 FOR j=0 TO n-1 STEP 256
+295   FOR i=0 TO 255
+300     IF PEEK(b+j+i)<>i THEN PRINT "FAIL: byte offset ";j+i: STOP
+305   END FOR i
+310 END FOR j
+320 FOR i=0 TO 15
+330   IF PEEK(p+i)<>165 OR PEEK(b+n+i)<>165 THEN PRINT "FAIL: guard offset ";i: STOP
+340 END FOR i
+350 PRINT "PASS: final payload and memory guards verified"
+360 PRINT "Bytes per operation: ";n;"  Repetitions: ";reps
+370 PRINT "WRITE (delete + save) seconds: ";ws
+380 IF ws>0 THEN PRINT "WRITE KiB/s: ";n*reps/1024/ws
+390 PRINT "READ seconds: ";rs
+400 IF rs>0 THEN PRINT "READ KiB/s: ";n*reps/1024/rs
+410 IF ws<10 OR rs<10 THEN PRINT "Short timing: increase reps for better precision"
+420 PRINT "Test file retained: ";f$
+430 PRINT "Reset and reload the drivers before another run to reclaim RESPR memory."

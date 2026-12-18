@@ -1,0 +1,1489 @@
+"""SNL protocol v2 server. See docs/SERIAL_OPEN.md for the wire format."""
+from collections import namedtuple
+import datetime
+import errno
+import io
+import json
+import os
+import shutil
+import secrets
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import time
+
+CONFIG_PATH = "snl_config.json"
+MAX_BLOCK = 2048
+MAX_READ_BLOCK = 4096
+MAX_FILE = 0x7FFFFFFF
+EMULATOR_MAGIC = b"]!QDOS File Header"
+READY_REQUEST = b"~SNL?"
+READY_REPLY = b"~SNL!"
+READY_TOKEN_LENGTH = 16  # two 32-bit values encoded as ASCII A..P nibbles
+
+
+def log_message(message, *, file=None, flush=True):
+    """Prefix each console line with the host's local date/time to milliseconds."""
+    timestamp = datetime.datetime.now().strftime("%m/%d/%Y %H:%M:%S.%f")[:-3]
+    for line in str(message).splitlines() or [""]:
+        try:
+            print(f"{timestamp} {line}", file=file, flush=flush)
+        except BrokenPipeError:
+            # Ctrl-C can stop tee before our finally block prints its summary.
+            # Logging must not interrupt file/session cleanup. Redirect the
+            # broken descriptor so Python's final buffered flush is safe too.
+            stream = sys.stdout if file is None else file
+            try:
+                with open(os.devnull, "w") as sink:
+                    os.dup2(sink.fileno(), stream.fileno())
+            except (AttributeError, OSError, ValueError):
+                pass  # In-memory/custom output streams may have no descriptor.
+            return
+
+
+def read_ready_probe(port):
+    """Read after '~'; another '~' restarts an interrupted probe.
+
+    Probe bytes are outside the binary command range. A daemon starting in
+    the middle of a probe can safely discard its tail as unknown commands.
+    """
+    candidate = bytearray(b"~")
+    while True:
+        byte = read_exact(port, 1)
+        if byte == b"~":
+            candidate = bytearray(byte)
+            continue
+        candidate.extend(byte)
+        if byte == b"\n":
+            token = bytes(candidate[5:-1])
+            if (candidate.startswith(READY_REQUEST) and len(token) == READY_TOKEN_LENGTH
+                    and all(65 <= value <= 80 for value in token)):
+                return token
+            return None
+        if len(candidate) >= 22:
+            return None
+NF, EX, IU, EF, DF, BN, TE, BP, NI, RO = -7, -8, -9, -10, -11, -12, -13, -15, -19, -20
+
+
+class QDOSError(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+def status(code):
+    return bytes((code & 255,))
+
+
+def read_exact(port, count):
+    data = bytearray()
+    while len(data) < count:
+        part = port.read(count - len(data))
+        if not part:
+            raise EOFError("Serial stream ended inside a packet")
+        data.extend(part)
+    return bytes(data)
+
+
+def write_all(port, data):
+    view = memoryview(data)
+    while view:
+        sent = port.write(view)
+        if not sent:
+            raise OSError("Serial write made no progress")
+        view = view[sent:]
+
+
+def write_reply(port, data, reply_delay=0, byte_delay=0):
+    """Diagnostic pacing for the original QL; delays are seconds."""
+    if reply_delay:
+        time.sleep(reply_delay)
+    if not byte_delay:
+        write_all(port, data)
+        return
+    for index, byte in enumerate(data):
+        write_all(port, bytes((byte,)))
+        port.flush()  # do not let USB buffering turn paced writes into a burst
+        if index + 1 < len(data):
+            time.sleep(byte_delay)
+
+
+def error_code(exc):
+    if isinstance(exc, QDOSError):
+        return exc.code
+    if isinstance(exc, FileNotFoundError):
+        return NF
+    if isinstance(exc, FileExistsError):
+        return EX
+    if isinstance(exc, PermissionError):
+        return RO
+    if isinstance(exc, (UnicodeError, ValueError, IsADirectoryError)):
+        return BN
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EFBIG):
+        return DF
+    return TE
+
+
+def qdos_timestamp(local_time):
+    """Encode a host-local wall time as unsigned QDOS seconds since 1961."""
+    seconds = int((local_time - datetime.datetime(1961, 1, 1)).total_seconds())
+    return max(0, min(0xFFFFFFFE, seconds))
+
+
+def qdos_now():
+    return qdos_timestamp(datetime.datetime.now())
+
+
+class MdvImage:
+    """Read QLAY cartridge images in logical file and block order."""
+    SECTOR_SIZE = 686
+    SECTOR_COUNT = 255
+    IMAGE_SIZE = SECTOR_SIZE * SECTOR_COUNT
+
+    @classmethod
+    def load(cls, path):
+        if (not path.name.lower().endswith((".mdv", "_mdv"))
+                or path.is_symlink() or not path.is_file()):
+            return None
+        try:
+            with path.open("rb") as stream:
+                if os.fstat(stream.fileno()).st_size != cls.IMAGE_SIZE:
+                    return None
+                data = stream.read(cls.IMAGE_SIZE + 1)
+            return cls(data)
+        except (FileNotFoundError, IsADirectoryError, ValueError):
+            return None
+
+    def __init__(self, data):
+        if len(data) != self.IMAGE_SIZE:
+            raise ValueError("Wrong MDV image size")
+        sectors = {}
+        for offset in range(0, len(data), self.SECTOR_SIZE):
+            sector = data[offset:offset + self.SECTOR_SIZE]
+            if sector[10:13] != b"\xff\xff\xff":
+                continue  # Bad sectors can be left blank.
+            number = sector[13]
+            if number >= self.SECTOR_COUNT or number in sectors:
+                raise ValueError("Invalid MDV sector number")
+            sectors[number] = sector
+        map_sector = sectors.get(0)
+        if map_sector is None or map_sector[52:54] not in (b"\xf8\x00", b"\x80\x00"):
+            raise ValueError("Missing MDV sector map")
+        # The map payload assigns each physical sector to a file and block.
+        self.label = map_sector[14:24]
+        self.free = 0
+        self.total = 1  # Sector zero is reserved for the map.
+        files = {}
+        for number in range(1, self.SECTOR_COUNT):
+            file_number, block_number = map_sector[52 + number * 2:54 + number * 2]
+            if file_number == 0xfd:
+                self.free += 1
+                self.total += 1
+            if file_number > 0xf0:
+                continue
+            sector = sectors.get(number)
+            if sector is None or sector[40:42] != bytes((file_number, block_number)):
+                raise ValueError("MDV map and block header disagree")
+            blocks = files.setdefault(file_number, {})
+            if block_number in blocks:
+                raise ValueError("Duplicate MDV file block")
+            blocks[block_number] = sector[52:564]
+            self.total += 1
+
+        def read_file(number):
+            blocks = files.get(number, {})
+            first = blocks.get(0, b"")
+            length = int.from_bytes(first[:4], "big")
+            block_count = (length + 511) // 512
+            if length < 64 or block_count > len(blocks):
+                raise ValueError("Invalid MDV file length")
+            try:
+                return b"".join(blocks[index] for index in range(block_count))[:length]
+            except KeyError as exc:
+                raise ValueError("Missing MDV file block") from exc
+
+        directory = read_file(0)
+        if len(directory) % 64:
+            raise ValueError("Invalid MDV directory length")
+        self.files = {}
+        for offset in range(64, len(directory), 64):
+            entry = directory[offset:offset + 64]
+            name_length = int.from_bytes(entry[14:16], "big")
+            if not name_length:
+                continue  # Deleted directory slot.
+            if name_length > 36:
+                raise ValueError("Invalid MDV filename length")
+            name = entry[16:16 + name_length]
+            if name.lower() in self.files:
+                raise ValueError("Ambiguous MDV filename")
+            content = read_file(offset // 64)
+            # The directory copy can omit executable type and data space.
+            self.files[name.lower()] = (name, content[:64], content[64:])
+
+
+def read_image_at(source, offset, count):
+    source.seek(offset)
+    data = source.read(count)
+    if len(data) != count:
+        raise OSError("Truncated WIN image")
+    return data
+
+
+class WinFile:
+    """Seekable view of a QLWA chain, excluding its reserved first 64 bytes."""
+    def __init__(self, source, chain, cluster_size, length):
+        self.source = source
+        self.chain = chain
+        self.cluster_size = cluster_size
+        self.size = length - 64
+        self.position = 0
+
+    def seek(self, offset):
+        self.position = offset
+
+    def read(self, count):
+        remaining = min(count, self.size - self.position)
+        data = bytearray()
+        while remaining > 0:
+            index, within = divmod(self.position + 64, self.cluster_size)
+            take = min(remaining, self.cluster_size - within)
+            offset = self.chain[index] * self.cluster_size + within
+            data.extend(read_image_at(self.source, offset, take))
+            self.position += take
+            remaining -= take
+        return bytes(data)
+
+    def close(self):
+        self.source.close()
+
+
+class WinEntry(namedtuple("WinEntry", "name header cluster length")):
+    @property
+    def directory(self):
+        return self.header[5] == 255
+
+
+class WinImage:
+    """Read a standalone QLWA image using its big-endian cluster map."""
+    def __init__(self, source):
+        header = read_image_at(source, 0, 64)
+        label_length = struct.unpack_from(">H", header, 4)[0]
+        sectors = struct.unpack_from(">H", header, 0x22)[0]
+        count, free, map_sectors, _, first_free, root, root_length = struct.unpack_from(">6HI", header, 0x2a)
+        self.cluster_size = sectors * 512
+        map_length = 64 + count * 2
+        if (header[:4] != b"QLWA" or label_length > 20 or not sectors or not count
+                or free >= count or map_length > map_sectors * 512
+                or count * self.cluster_size > os.fstat(source.fileno()).st_size):
+            raise OSError("Invalid WIN geometry")
+        self.label = header[6:6 + label_length]
+        self.free, self.total = free * sectors, count * sectors
+        self.root = WinEntry(b"", bytes(5) + b"\xff" + bytes(58), root, root_length)
+
+        map_count = (map_sectors + sectors - 1) // sectors
+        if map_count >= count:
+            raise OSError("Invalid WIN map size")
+        table = bytearray(read_image_at(source, 0, min(self.cluster_size, map_length)))
+        cluster = struct.unpack_from(">H", table, 64)[0]
+        reserved = {0}
+        # Older qxltools images omit the links for a contiguous allocation map.
+        if map_count > 1 and not cluster:
+            table = read_image_at(source, 0, map_length)
+            reserved.update(range(1, map_count))
+        else:
+            for _ in range(1, map_count):
+                if not 0 < cluster < count or cluster in reserved:
+                    raise OSError("Invalid WIN map chain")
+                reserved.add(cluster)
+                remaining = min(self.cluster_size, map_length - len(table))
+                if remaining:
+                    table.extend(read_image_at(source, cluster * self.cluster_size, remaining))
+                if 66 + 2 * cluster > len(table):
+                    raise OSError("WIN map link lies outside the map read so far")
+                cluster = struct.unpack_from(">H", table, 64 + 2 * cluster)[0]
+            if cluster:
+                raise OSError("Unterminated WIN map chain")
+        self.fat = struct.unpack_from(f">{count}H", table, 64)
+        self.reserved = reserved.union(self.chain(first_free, free, reserved))
+
+    @staticmethod
+    def matches(path):
+        if (not path.name.lower().endswith((".win", "_win"))
+                or path.is_symlink() or not path.is_file()):
+            return False
+        try:
+            with path.open("rb") as source:
+                return source.read(4) == b"QLWA"
+        except (FileNotFoundError, IsADirectoryError):
+            return False
+
+    def chain(self, cluster, count, reserved):
+        if count > len(self.fat) - len(reserved):
+            raise OSError("Invalid WIN chain length")
+        chain = []
+        seen = set()
+        for _ in range(count):
+            if not 0 < cluster < len(self.fat) or cluster in seen or cluster in reserved:
+                raise OSError("Invalid or circular WIN cluster chain")
+            chain.append(cluster)
+            seen.add(cluster)
+            cluster = self.fat[cluster]
+        if cluster:
+            raise OSError("Unterminated WIN cluster chain")
+        return chain
+
+    def file(self, source, entry, reserved):
+        length = entry.length
+        if not 64 <= length <= MAX_FILE + 64 or (entry.directory and length % 64):
+            raise OSError("Invalid WIN file length")
+        count = (length + self.cluster_size - 1) // self.cluster_size
+        return WinFile(source, self.chain(entry.cluster, count, reserved), self.cluster_size, length)
+
+    def entries(self, directory, stream):
+        stream.seek(0)
+        parent = directory.name.lower() + b"_" if directory.name else b""
+        entries_left = len(self.fat) - len(self.reserved)
+        while block := stream.read(4096):
+            for offset in range(0, len(block), 64):
+                header = block[offset:offset + 64]
+                length = struct.unpack_from(">I", header)[0]
+                if not length:
+                    continue  # Deleted directory slot.
+                name_length = struct.unpack_from(">H", header, 14)[0]
+                # Each live entry needs at least one allocated cluster of its own.
+                entries_left -= 1
+                if (entries_left < 0 or not 1 <= name_length <= 36
+                        or not 64 <= length <= MAX_FILE + 64 or (header[5] == 255 and length % 64)):
+                    raise OSError("Invalid WIN directory entry")
+                name = header[16:16 + name_length]
+                if header[5] == 255 and name.endswith(b"_"):
+                    name = name[:-1]
+                if len(name) <= len(parent) or not name.lower().startswith(parent):
+                    raise OSError("WIN directory entry has an invalid parent")
+                cluster = struct.unpack_from(">H", header, 0x3a)[0]
+                yield WinEntry(name, header, cluster, length)
+
+    def resolve(self, source, member, listing):
+        directory = self.root
+        reserved = self.reserved.copy()
+        requested = member.lower()
+        while True:
+            stream = self.file(source, directory, reserved)
+            reserved.update(stream.chain)  # Reject links back into ancestor directories.
+            key = directory.name.lower()
+            if requested == key or (key and requested == key + b"_"):
+                return directory, stream, True, b""
+            match = None
+            for entry in self.entries(directory, stream):
+                key = entry.name.lower()
+                if key == requested or (entry.directory and requested.startswith(key + b"_")):
+                    if match is None or len(key) > len(match.name):
+                        match = entry
+                    elif len(key) == len(match.name):
+                        raise OSError("Ambiguous WIN filename")
+            if match is not None and match.directory:
+                directory = match
+            elif listing:
+                return directory, stream, True, requested
+            elif match is not None:
+                return match, self.file(source, match, reserved), False, b""
+            else:
+                raise QDOSError(NF)
+
+
+def load_image(path):
+    # Keep a recognized WIN image protected even if its filesystem is damaged.
+    return WinImage if WinImage.matches(path) else MdvImage.load(path)
+
+
+class Session:
+    """One file per connection; translate emulator wrappers to QDOS metadata."""
+    def __init__(self, drives):
+        self.drives = {str(k): Path(v).resolve() for k, v in drives.items()}
+        self.file = None
+        self.path = None
+        self.name = b""
+        self.mode = 1
+        self.header = bytearray(64)
+        self.payload_base = 0
+        self.drive = None
+        self.modified = False
+        self.date_fixed = False
+        self.version_fixed = False
+        self.image_medium = None
+        self.image_size = 0
+        self.image_member = b""
+
+    def require_file(self, writing=False):
+        if self.file is None:
+            raise QDOSError(-6)
+        if writing and (self.mode in (1, 4) or self.image_medium is not None):
+            raise QDOSError(RO)
+
+    def meta_path(self):
+        return self.path.parent / ".snl_headers" / (self.path.name + ".json")
+
+    def save_header(self):
+        self.require_file()
+        if self.image_medium is not None:
+            raise QDOSError(RO)
+        dest = self.meta_path()
+        dest.parent.mkdir(exist_ok=True)
+        # Keep metadata inside the drive even if an administrator placed a symlink.
+        if dest.parent.resolve() != self.path.parent / ".snl_headers":
+            raise QDOSError(BN)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=dest.parent, delete=False) as out:
+                tmp = out.name
+                json.dump({"header": self.header.hex(), "wrapper_metadata": bool(self.payload_base)}, out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, dest)
+            tmp = None
+        finally:
+            if tmp is not None:
+                os.unlink(tmp)
+
+    @staticmethod
+    def validate_name(name, empty=False):
+        text = name.decode("ascii")
+        if ((not name and not empty) or len(name) > 36 or text in (".", "..")
+                or any(c in text for c in ("/", "\\", "\x00"))
+                or text.lower().startswith(".snl_")):
+            raise QDOSError(BN)
+        return text
+
+    def drive_root(self, drive):
+        root = self.drives.get(str(drive))
+        if root is None or not root.is_dir():
+            raise QDOSError(NF)
+        return root
+
+    def match_entry(self, parent, text):
+        matches = [p for p in parent.iterdir()
+                   if p.name.isascii() and p.name.lower() == text.lower()]
+        if len(matches) > 1:
+            raise QDOSError(BN)
+        if matches and matches[0].is_symlink():
+            raise QDOSError(BN)
+        return matches[0] if matches else None
+
+    def resolve_name(self, drive, name, images=None, *, empty=False):
+        """Return the host path, optional disk image, and image member name."""
+        if images is None:
+            images = {}
+
+        def image_for(path):
+            if path not in images:
+                images[path] = load_image(path)
+            return images[path]
+
+        text = self.validate_name(name, empty=empty)
+        mapped = self.drives.get(str(drive))
+        if mapped is not None and not mapped.is_dir() and image_for(mapped) is WinImage:
+            return mapped, WinImage, name
+        parent = self.drive_root(drive)
+        if not name:
+            return parent, None, b""
+        while True:
+            self.validate_name(text.encode("ascii"))
+            # Exact flat names win, preserving existing underscore filenames.
+            exact = self.match_entry(parent, text)
+            if exact is not None:
+                return exact, image_for(exact), b""
+            # A trailing underscore may name a directory rather than a file.
+            if text.endswith("_"):
+                exact = self.match_entry(parent, text[:-1])
+                if exact is not None:
+                    image = image_for(exact)
+                    if exact.is_dir() or image is not None:
+                        return exact, image, b""
+            # Longest existing directory prefix wins; never split every '_'.
+            prefixes = [p for p in parent.iterdir()
+                        if p.name.isascii() and not p.name.startswith(".")
+                        and text.lower().startswith(p.name.lower() + "_")
+                        and not p.is_symlink()]
+            for chosen in sorted(prefixes, key=lambda p: len(p.name), reverse=True):
+                image = image_for(chosen)
+                if not chosen.is_dir() and image is None:
+                    continue
+                self.match_entry(parent, chosen.name)  # reject ambiguous case aliases
+                text = text[len(chosen.name) + 1:]
+                if image is not None:
+                    return chosen, image, text.encode("ascii")
+                parent = chosen
+                break
+            else:
+                return parent / text, None, b""
+
+    def qdos_name(self, drive, path):
+        return "_".join(path.relative_to(self.drive_root(drive)).parts).encode("ascii")
+
+    def directory_header(self, drive, path):
+        header = bytearray(64)
+        meta = path.parent / ".snl_headers" / (path.name + ".json")
+        if meta.parent.is_symlink() or meta.is_symlink():
+            raise QDOSError(BN)
+        if meta.exists():
+            raw = bytes.fromhex(json.loads(meta.read_text())["header"])
+            if len(raw) != 64:
+                raise QDOSError(BN)
+            header[:] = raw
+        header[5] = 255
+        name = self.qdos_name(drive, path)
+        header[14:52] = struct.pack(">H", len(name)) + name.ljust(36, b"\x00")
+        return header
+
+    def delete(self, drive, name, target=None):
+        if self.file is not None:
+            raise QDOSError(IU)
+        path, image, _ = target or self.resolve_name(drive, name)
+        if image is not None:
+            raise QDOSError(RO)
+        if path.is_symlink():
+            raise QDOSError(BN)
+        if not path.exists():
+            raise QDOSError(NF)
+        if not (path.is_file() or path.is_dir()):
+            raise QDOSError(BN)
+        directory = path.parent / ".snl_headers"
+        meta = directory / (path.name + ".json")
+        if directory.is_symlink() or meta.is_symlink() or (meta.exists() and not meta.is_file()):
+            raise QDOSError(BN)
+        if path.is_dir():
+            children = list(path.iterdir())
+            internal = path / ".snl_headers"
+            # Only empty metadata storage may be removed implicitly.
+            if any(child != internal for child in children) or (internal.exists() and
+                    (internal.is_symlink() or not internal.is_dir() or any(internal.iterdir()))):
+                raise QDOSError(IU)
+            if internal.exists():
+                internal.rmdir()
+            path.rmdir()
+        else:
+            path.unlink()
+        meta.unlink(missing_ok=True)
+
+    def open(self, drive, mode, name, target=None):
+        if mode not in (0, 1, 2, 3, 4):
+            raise QDOSError(NI)
+        self.validate_name(name, empty=mode == 4)
+        if target is None:
+            target = self.resolve_name(drive, name, empty=mode == 4)
+        path, image, member = target
+        if image is not None:
+            return self.open_image(drive, mode, path, image, member)
+        if mode == 4:
+            return self.open_directory(drive, name, path)
+        root = path.parent
+        if path.is_dir():
+            if mode in (2, 3):
+                raise QDOSError(EX)
+            return self.open_directory(drive, name, path)
+        if mode == 2 and path.exists():
+            raise QDOSError(EX)
+        # A new OPEN recovers a stale session after a QL-side port close/reopen.
+        self.close()
+        header = bytearray(64)
+        meta = root / ".snl_headers" / (path.name + ".json")
+        if (root / ".snl_headers").is_symlink():
+            raise QDOSError(BN)
+        f = path.open({0: "r+b", 1: "rb", 2: "x+b", 3: "w+b"}[mode], buffering=0)
+        base = 0
+        try:
+            file_stat = os.fstat(f.fileno())
+            size = file_stat.st_size
+            if mode in (0, 1):
+                prefix = f.read(44)
+                if prefix.startswith(EMULATOR_MAGIC):
+                    # sQLux FillQemulator/QHSetHeader: length is BE words.
+                    if len(prefix) < 20:
+                        raise QDOSError(BN)
+                    base = int.from_bytes(prefix[18:20], "big") * 2
+                    if base not in (30, 44) or size < base:
+                        raise QDOSError(BN)
+                    header[4:14] = prefix[20:30]
+                if meta.exists():
+                    if meta.is_symlink():
+                        raise QDOSError(BN)
+                    try:
+                        saved = json.loads(meta.read_text())
+                    except (ValueError, UnicodeError):
+                        if not base:
+                            raise
+                        saved = {}  # legacy stale sidecar cannot hide a wrapper
+                    if not base or saved.get("wrapper_metadata") is True:
+                        raw = bytes.fromhex(saved["header"])
+                        if len(raw) != 64:
+                            raise QDOSError(BN)
+                        if base:
+                            header[52:64] = raw[52:64]
+                        else:
+                            header[:] = raw
+                else:
+                    mtime = file_stat.st_mtime_ns // 1_000_000_000
+                    try:
+                        local_mtime = datetime.datetime.fromtimestamp(mtime)
+                    except (OverflowError, OSError, ValueError):
+                        pass  # Leave the date unset if the host cannot convert it.
+                    else:
+                        struct.pack_into(">I", header, 52, qdos_timestamp(local_mtime))
+            size -= base
+            if size > MAX_FILE:
+                raise QDOSError(-4)
+        except Exception:
+            f.close()
+            raise
+        self.file, self.path, self.name, self.mode = f, path, self.qdos_name(drive, path), mode
+        self.header = header
+        self.payload_base = base
+        self.drive = str(drive)
+        self.modified = mode in (2, 3)
+        self.date_fixed = self.version_fixed = False
+        if self.modified:
+            self.header[52:56] = struct.pack(">I", qdos_now())
+        try:
+            if mode in (2, 3):
+                self.save_header()  # discard stale metadata after overwrite
+        except Exception:
+            f.close()
+            self.file = None
+            raise
+        return size
+
+    def open_image(self, drive, mode, path, image, member):
+        if mode in (2, 3):
+            raise QDOSError(RO)
+        self.validate_name(member, empty=True)
+        logical = b"" if path == self.drives[str(drive)] else self.qdos_name(drive, path)
+        if image is WinImage:
+            mode, logical, header, stream, size, medium = self.open_win(drive, mode, path, member, logical)
+        else:
+            mode, logical, header, data = self.open_mdv(drive, mode, path, image, member, logical)
+            stream, size = io.BytesIO(data), len(data)
+            medium = (image.free, image.total, image.label)
+        try:
+            self.close()
+        except Exception:
+            stream.close()
+            raise
+        self.file = stream
+        self.path, self.name, self.mode = path, logical, mode
+        self.drive = str(drive)
+        self.header = header
+        self.payload_base = 0
+        self.modified = self.date_fixed = self.version_fixed = False
+        self.image_medium = medium
+        self.image_size = size
+        self.image_member = member.lower() if mode != 4 else b""
+        return size
+
+    def open_mdv(self, drive, mode, path, image, member, logical):
+        if mode == 4 or not member:
+            mode = 4
+            records = bytearray()
+            known_images = {path: image}
+            for key, (name, raw_header, payload) in image.files.items():
+                if not key.startswith(member.lower()):
+                    continue
+                full_name = logical + b"_" + name
+                try:
+                    self.validate_name(name)
+                    resolved, _, leaf = self.resolve_name(drive, full_name, known_images)
+                except (ValueError, QDOSError):
+                    continue  # This member cannot be addressed through SNL.
+                if resolved == path and leaf.lower() == key:
+                    record = bytearray(raw_header)
+                    struct.pack_into(">I", record, 0, len(payload) + 64)
+                    record[14:52] = struct.pack(">H", len(full_name)) + full_name.ljust(36, b"\x00")
+                    records.extend(record)
+            header, data = bytearray(64), records
+            header[5] = 255
+        else:
+            entry = image.files.get(member.lower())
+            if entry is None:
+                raise QDOSError(NF)
+            name, raw_header, data = entry
+            logical += b"_" + name
+            header = bytearray(raw_header)
+        return mode, logical, header, data
+
+    def open_win(self, drive, mode, path, member, logical):
+        prefix = logical + b"_" if logical else b""
+        source = path.open("rb")
+        try:
+            image = WinImage(source)
+            entry, stream, directory, filter_name = image.resolve(source, member, mode == 4)
+            header = bytearray(entry.header)
+            name = prefix + entry.name if entry.name else logical
+            medium = (image.free, image.total, image.label)
+            if not directory:
+                return mode, name, header, stream, stream.size, medium
+
+            records = bytearray()
+            seen = set()
+            known_images = {path: WinImage}
+            for child in image.entries(entry, stream):
+                key = child.name.lower()
+                if not key.startswith(filter_name):
+                    continue
+                full_name = prefix + child.name
+                try:
+                    self.validate_name(child.name)
+                    resolved, _, leaf = self.resolve_name(drive, full_name, known_images)
+                except (ValueError, QDOSError):
+                    continue  # The QDOS path cannot be addressed through SNL.
+                if resolved != path or leaf.lower() != key:
+                    continue  # An exact flat host name shadows this path.
+                if key in seen:
+                    raise OSError("Ambiguous WIN filename")
+                seen.add(key)
+                record = bytearray(child.header)
+                record[14:52] = struct.pack(">H", len(full_name)) + full_name.ljust(36, b"\x00")
+                records.extend(record)
+                if len(records) > MAX_FILE:
+                    raise QDOSError(-4)
+            source.close()
+            return 4, name, header, io.BytesIO(records), len(records), medium
+        except Exception:
+            source.close()
+            raise
+
+    def open_directory(self, drive, name, path):
+        folder, prefix = (path, "") if path.is_dir() else (path.parent, path.name)
+        self.close()
+        records = bytearray()
+        seen = set()
+        reader = Session(self.drives)
+        try:
+            for path in sorted(folder.iterdir(), key=lambda p: (p.name.lower(), p.name)):
+                text = path.name
+                if (text.startswith(".") or not text.isascii()
+                        or "\\" in text or not text.lower().startswith(prefix.lower())
+                        or path.is_symlink() or not (path.is_file() or path.is_dir())):
+                    continue
+                logical = self.qdos_name(drive, path)
+                if len(logical) > 36:
+                    continue
+                if text.lower() in seen:
+                    raise QDOSError(BN)
+                seen.add(text.lower())
+                if path.is_dir():
+                    header = self.directory_header(drive, path)
+                    size = 0
+                else:
+                    target = reader.resolve_name(drive, logical)
+                    if target[0] != path:
+                        raise QDOSError(BN)
+                    if target[1] is not None:
+                        header = self.directory_header(drive, path)
+                        size = 0
+                    else:
+                        reader.open(drive, 1, logical, target)
+                        header = bytearray(reader.read_header())
+                        size = reader.file_size()
+                        reader.close()
+                header[:4] = struct.pack(">I", size + 64)
+                records.extend(header)
+                if len(records) > MAX_FILE:
+                    raise QDOSError(-4)
+        finally:
+            reader.close()
+        self.file = io.BytesIO(records)
+        self.path, self.name, self.mode = folder, name, 4
+        self.drive = str(drive)
+        self.header = self.directory_header(drive, folder) if folder != self.drive_root(drive) else bytearray(64)
+        self.payload_base = 0
+        self.modified = False
+        self.header[5] = 255
+        return len(records)
+
+    def file_size(self):
+        if self.image_medium is not None:
+            return self.image_size
+        if self.mode == 4:
+            return self.file.getbuffer().nbytes
+        return os.fstat(self.file.fileno()).st_size - self.payload_base
+
+    def medium_info(self):
+        self.require_file()
+        if self.image_medium is not None:
+            free, total, label = self.image_medium
+            return struct.pack(">HH10s", min(free, 32767), min(total, 32767), label.ljust(10, b" "))
+        root = self.path if self.mode == 4 else self.path.parent
+        usage = shutil.disk_usage(root)
+        # Stock DIR prints these 16-bit counts as signed decimal words.
+        # Cap rather than wrap/print negatives on modern Linux volumes.
+        free = min(usage.free // 512, 32767)
+        total = min(usage.total // 512, 32767)
+        label = ("SNL" + self.drive).encode("ascii")[:10].ljust(10, b" ")
+        return struct.pack(">HH", free, total) + label
+
+    def read(self, offset, count):
+        self.require_file()
+        if not 0 <= offset <= MAX_FILE or not 0 <= count <= MAX_READ_BLOCK:
+            raise QDOSError(BP)
+        self.file.seek(self.payload_base + offset)
+        return self.file.read(count)
+
+    def write(self, offset, data):
+        self.require_file(writing=True)
+        if offset < 0 or offset > MAX_FILE or offset + len(data) > MAX_FILE or len(data) > MAX_BLOCK:
+            raise QDOSError(BP)
+        self.file.seek(self.payload_base + offset)
+        # Return an actual count; a short disk write must never be acknowledged as full.
+        actual = self.file.write(data)
+        if actual:
+            self.modified = True
+        return actual
+
+    def read_header(self):
+        self.require_file()
+        header = self.header.copy()
+        header[:4] = struct.pack(">I", self.file_size())
+        header[14:52] = struct.pack(">H", len(self.name)) + self.name.ljust(36, b"\x00")
+        return bytes(header)
+
+    def set_header(self, data):
+        self.require_file(writing=True)
+        self.modified = True
+        if self.payload_base:
+            # Embedded type/data-space attributes remain authoritative.
+            self.file.seek(20)
+            write_all(self.file, data[4:14])
+            self.flush()
+            self.header[4:14] = data[4:14]
+        else:
+            self.header[4:14] = data[4:14]  # length is maintained from the payload
+            self.save_header()
+
+    def rename(self, full_name):
+        self.require_file(writing=True)
+        # IOF.RNAM supplies a device-qualified QDOS name; no cross-drive moves.
+        if (len(full_name) < 6 or full_name[:3].lower() != b"snl"
+                or full_name[4:5] != b"_"
+                or full_name[3:4] != self.drive.encode("ascii")):
+            raise QDOSError(BN)
+        name = full_name[5:]
+        matched, image, _ = self.resolve_name(self.drive, name)
+        if image is not None:
+            raise QDOSError(RO)
+        old = self.path
+        if old.is_symlink() or matched.is_symlink():
+            raise QDOSError(BN)
+        if matched != old and matched.exists():
+            raise QDOSError(EX)
+        # Resolve the destination parent using the same directory rules.
+        dest = matched.parent / (name.decode("ascii") if matched.parent == self.drive_root(self.drive)
+                                 else name.decode("ascii")[len(self.qdos_name(self.drive, matched.parent)) + 1:])
+        if dest == old:
+            return
+        old_meta = self.meta_path()
+        new_meta = dest.parent / ".snl_headers" / (dest.name + ".json")
+        if (old_meta.parent.is_symlink() or old_meta.is_symlink()
+                or (old_meta.exists() and not old_meta.is_file())):
+            raise QDOSError(BN)
+        # Orphan metadata must not be overwritten either. Allow a case-only
+        # rename of the same entry on a case-insensitive host filesystem.
+        if new_meta.parent.is_symlink():
+            raise QDOSError(BN)
+        for entry in new_meta.parent.iterdir() if new_meta.parent.exists() else ():
+            if entry.name.lower() == new_meta.name.lower() and entry != old_meta:
+                raise QDOSError(EX)
+        if old_meta.exists():
+            new_meta.parent.mkdir(exist_ok=True)
+        old.rename(dest)
+        try:
+            if old_meta.exists():
+                old_meta.rename(new_meta)
+        except OSError:
+            try:
+                dest.rename(old)
+            except OSError:
+                # Keep subsequent operations pointed at the actual payload.
+                self.path, self.name = dest, self.qdos_name(self.drive, dest)
+                raise
+            raise
+        self.path, self.name = dest, self.qdos_name(self.drive, dest)
+
+    def make_directory(self, key):
+        self.require_file(writing=True)
+        if key != 0 or self.file_size() != 0 or self.payload_base:
+            raise QDOSError(BP)
+        old = self.path
+        dest = old.with_name(old.name[:-1] if old.name.endswith("_") else old.name)
+        if not dest.name or dest.name.startswith("."):
+            raise QDOSError(BN)
+        other = self.match_entry(dest.parent, dest.name)
+        if other is not None and other != old:
+            raise QDOSError(EX)
+        old_meta = self.meta_path()
+        new_meta = dest.parent / ".snl_headers" / (dest.name + ".json")
+        if old_meta.parent.is_symlink() or old_meta.is_symlink() or new_meta.is_symlink():
+            raise QDOSError(BN)
+        if new_meta != old_meta and new_meta.exists():
+            raise QDOSError(EX)
+        prefix = dest.name + "_"
+        candidates = []
+        seen = set()
+        for entry in old.parent.iterdir():
+            if entry == old or not entry.name.lower().startswith(prefix.lower()):
+                continue
+            suffix = entry.name[len(prefix):]
+            if (not suffix or suffix.startswith(".") or not suffix.isascii()
+                    or entry.is_symlink() or not (entry.is_file() or entry.is_dir())
+                    or load_image(entry) is not None):
+                raise QDOSError(BN)
+            if suffix.lower() in seen:
+                raise QDOSError(BN)
+            seen.add(suffix.lower())
+            meta = entry.parent / ".snl_headers" / (entry.name + ".json")
+            if meta.is_symlink() or (meta.exists() and not meta.is_file()):
+                raise QDOSError(BN)
+            candidates.append((entry, suffix, meta))
+        self.flush()
+        original_header = self.header[:]
+        original_name = self.name
+        original_mode = self.mode
+        moved = []
+        created = removed = False
+        self.file.close()
+        self.file = None
+        try:
+            old.unlink()
+            removed = True
+            dest.mkdir()
+            created = True
+            for entry, suffix, meta in candidates:
+                target = dest / suffix
+                entry.rename(target)
+                moved.append((entry, target))
+                if meta.exists():
+                    target_meta = dest / ".snl_headers" / (suffix + ".json")
+                    target_meta.parent.mkdir(exist_ok=True)
+                    meta.rename(target_meta)
+                    moved.append((meta, target_meta))
+            if old_meta != new_meta and old_meta.exists():
+                old_meta.rename(new_meta)
+                moved.append((old_meta, new_meta))
+            # Reopen as the directory channel required by IOF.MKDR.
+            return self.open_directory(self.drive, self.qdos_name(self.drive, dest), dest)
+        except Exception:
+            if self.file is not None:
+                self.file.close()
+                self.file = None
+            for before, after in reversed(moved):
+                after.rename(before)
+            if created:
+                internal = dest / ".snl_headers"
+                if internal.exists():
+                    internal.rmdir()
+                dest.rmdir()
+            if removed:
+                old.touch(exist_ok=False)
+            self.path, self.name, self.mode = old, original_name, original_mode
+            self.header = original_header
+            self.file = old.open("r+b", buffering=0)
+            raise
+
+    def truncate(self, offset):
+        self.require_file(writing=True)
+        size = self.file_size()
+        if not 0 <= offset <= size:
+            raise QDOSError(BP)
+        if offset != size:
+            self.file.truncate(self.payload_base + offset)
+            self.modified = True
+
+    def file_date(self, value, selector):
+        self.require_file()
+        if self.mode == 4:
+            raise QDOSError(BP)
+        if selector not in (0, 2):
+            raise QDOSError(BP)
+        offset = 52 if selector == 0 else 60
+        if value != 0xFFFFFFFF:
+            if selector == 0:
+                self.require_file(writing=True)
+            value = qdos_now() if value == 0 else value
+            old = self.header[:]
+            self.header[offset:offset + 4] = struct.pack(">I", value)
+            try:
+                self.save_header()
+            except Exception:
+                self.header[:] = old
+                raise
+            if selector == 0:
+                self.date_fixed = True
+        return struct.unpack(">I", self.header[offset:offset + 4])[0]
+
+    def file_version(self, value):
+        self.require_file()
+        if self.mode == 4:
+            raise QDOSError(BP)
+        if value != 0xFFFFFFFF:
+            if value > 65535:
+                raise QDOSError(BP)
+            # Zero preserves the current version, including on read-only COPY sources.
+            if value:
+                self.require_file(writing=True)
+                old = self.header[:]
+                self.header[56:58] = struct.pack(">H", value)
+                try:
+                    self.save_header()
+                except Exception:
+                    self.header[:] = old
+                    raise
+            self.version_fixed = True
+        return struct.unpack(">H", self.header[56:58])[0]
+
+    def extended_info(self, key):
+        self.require_file()
+        if key != 0:
+            raise QDOSError(BP)
+        info = bytearray(64)
+        if self.image_medium is None:
+            usage = shutil.disk_usage(self.path if self.mode == 4 else self.path.parent)
+            total = min(usage.total // 512, 0xFFFFFFFF)
+            free = min(usage.free // 512, 0xFFFFFFFF)
+            label = ("SNL" + self.drive).encode("ascii")[:20]
+        else:
+            free, total, label = self.image_medium
+            label = label.rstrip(b" \x00")
+        info[:2] = struct.pack(">H", len(label))
+        info[2:2 + len(label)] = label
+        info[22:27] = b"\x00\x03SNL"
+        info[28] = int(self.drive)
+        # A shared file channel does not make the medium read-only.
+        info[29] = int(self.image_medium is not None or not os.access(self.drives[self.drive], os.W_OK))
+        struct.pack_into(">HIII", info, 30, 512, total, free, 64)
+        info[44] = 1  # QDOS logical file/header format
+        info[47] = 2  # host disk
+        info[49:64] = b"\xff" * 15
+        return bytes(info)
+
+    def flush(self):
+        self.require_file()
+        if self.mode not in (1, 4) and self.image_medium is None:
+            if self.modified:
+                old = self.header[:]
+                if not self.date_fixed:
+                    self.header[52:56] = struct.pack(">I", qdos_now())
+                if not self.version_fixed:
+                    version = struct.unpack(">H", self.header[56:58])[0]
+                    self.header[56:58] = struct.pack(">H", (version + 1) & 65535)
+                try:
+                    self.save_header()
+                except Exception:
+                    self.header[:] = old
+                    raise
+                self.modified = False
+            self.file.flush()
+            os.fsync(self.file.fileno())
+
+    def close(self):
+        if self.file is not None:
+            try:
+                self.flush()
+            finally:
+                self.file.close()
+                self.file = None
+                self.image_medium = None
+                self.image_size = 0
+                self.image_member = b""
+
+
+class PacketPort:
+    """In-memory complete request/reply adapter for the existing operations."""
+    def __init__(self, request):
+        self.input = io.BytesIO(request)
+        self.output = bytearray()
+
+    def read(self, count):
+        return self.input.read(count)
+
+    def write(self, data):
+        self.output.extend(data)
+        return len(data)
+
+
+class SessionPool:
+    """Independent open files on one serialized serial connection."""
+    def __init__(self, drives, statistics=True):
+        self.drives = drives
+        self.sessions = {}
+        self.legacy = Session(drives)
+        self.epoch = None
+        self.ready_counter = None
+        self.next_handle = secrets.randbelow(0x7FFFFFFE) + 1
+        self.statistics = statistics
+        self.peak = self.opens = self.closes = self.rejected = 0
+
+    def event(self, action, **fields):
+        if self.statistics:
+            detail = " ".join(f"{k}={v!r}" for k, v in fields.items())
+            log_message(f"SNL {action} {detail} active={len(self.sessions)} peak={self.peak}", flush=True)
+
+    def open(self, drive, mode, name):
+        session = Session(self.drives)
+        target = session.resolve_name(drive, name, empty=mode == 4)
+        path, image, member = target
+        # Directory snapshots coexist with file operations. Each file or image
+        # member permits multiple shared readers or one exclusive channel.
+        if mode != 4 and not path.is_dir() and (image is None or (member and mode in (0, 1))):
+            for opened in self.sessions.values():
+                if opened.path != path:
+                    continue
+                if image is not None and opened.image_member != member.lower():
+                    continue
+                if not (opened.mode == 1 and mode == 1):
+                    raise QDOSError(IU)
+        if self.next_handle > 0xFFFFFFFF:
+            raise QDOSError(-3)
+        size = session.open(drive, mode, name, target)
+        handle = self.next_handle
+        self.next_handle += 1  # never reuse handles during this daemon run
+        self.sessions[handle] = session
+        self.opens += 1
+        self.peak = max(self.peak, len(self.sessions))
+        self.event("OPEN", handle=handle, drive=drive, mode=mode, file=session.name.decode("ascii"))
+        return handle, size
+
+    def close_handle(self, handle):
+        session = self.sessions.pop(handle, None)
+        if session is None:
+            raise QDOSError(-6)
+        try:
+            session.close()
+        finally:
+            self.closes += 1
+            self.event("CLOSE", handle=handle, file=session.name.decode("ascii"))
+
+    def close_all(self, reason="shutdown"):
+        # One failed flush must not prevent cleanup of the other sessions.
+        for handle in list(self.sessions):
+            try:
+                self.close_handle(handle)
+            except (OSError, ValueError, KeyError, QDOSError) as exc:
+                self.event("CLOSE ERROR", handle=handle, error=str(exc))
+        try:
+            self.legacy.close()
+        except (OSError, ValueError, KeyError, QDOSError) as exc:
+            self.event("CLOSE ERROR", handle="legacy", error=str(exc))
+        self.event("SUMMARY", reason=reason, opens=self.opens, closes=self.closes,
+                   rejected=self.rejected)
+
+    def ready(self, token):
+        epoch = token[:8]
+        counter = token[8:]
+        if self.sessions and (epoch != self.epoch or (self.ready_counter is not None
+                                                    and counter <= self.ready_counter)):
+            self.close_all("QL reset")
+        self.epoch = epoch
+        self.ready_counter = counter
+        self.legacy.close()
+
+    def delete(self, drive, name):
+        scratch = Session(self.drives)
+        target = scratch.resolve_name(drive, name)
+        path, image, _ = target
+        if image is None and any(opened.path == path for opened in self.sessions.values()):
+            raise QDOSError(IU)
+        scratch.delete(drive, name, target)
+
+    def check_directory_conversion(self, session):
+        leaf = session.path.name
+        prefix = (leaf[:-1] if leaf.endswith("_") else leaf).lower() + "_"
+        for opened in self.sessions.values():
+            if (opened is not session and opened.path.parent == session.path.parent
+                    and opened.path.name.lower().startswith(prefix)):
+                raise QDOSError(IU)
+
+
+def collect_request(port, cmd):
+    """Consume a complete inner request even when its handle is invalid."""
+    if cmd in (0x04, 0x15, 0x17, 0x18):
+        body = b""
+    elif cmd == 0x16:
+        body = read_exact(port, 14)
+    elif cmd in (0x12, 0x13):
+        body = read_exact(port, 6)
+        if cmd == 0x13:
+            body += read_exact(port, int.from_bytes(body[4:6], "big"))
+    elif cmd == 0x19:
+        body = read_exact(port, 5)
+    elif cmd in (0x1C, 0x1D, 0x1F, 0x20):
+        body = read_exact(port, 4)
+    elif cmd == 0x1E:
+        body = read_exact(port, 1)
+        body += read_exact(port, body[0])
+    else:
+        raise ValueError("Unknown handled command")
+    return bytes((cmd,)) + body
+
+
+def serve_pool(port, pool, trace=False, reply_delay=0, byte_delay=0):
+    cmd = read_exact(port, 1)[0]
+    if cmd == ord("~"):
+        token = read_ready_probe(port)
+        if token is not None:
+            pool.ready(token)
+            write_reply(port, READY_REPLY + token + b"\n", reply_delay, byte_delay)
+            if trace:
+                log_message(f"SNL READY token={token.decode('ascii')}", flush=True)
+        return
+    if cmd == 0x21:
+        drive, mode, length = read_exact(port, 3)
+        name = read_exact(port, length)
+        try:
+            if mode == 255:
+                pool.delete(drive, name)
+                reply = status(0)
+                pool.event("DELETE", drive=drive, file=name.decode("ascii"))
+            else:
+                handle, size = pool.open(drive, mode, name)
+                reply = status(0) + struct.pack(">II", handle, size)
+        except (OSError, ValueError, UnicodeError, KeyError, QDOSError) as exc:
+            code = error_code(exc)
+            pool.rejected += 1
+            pool.event("OPEN REJECTED" if mode != 255 else "DELETE REJECTED",
+                       drive=drive, mode=mode, file=name, status=code)
+            reply = status(code)
+    elif cmd == 0x22:
+        handle = int.from_bytes(read_exact(port, 4), "big")
+        inner = read_exact(port, 1)[0]
+        request = collect_request(port, inner)
+        session = pool.sessions.get(handle)
+        if trace:
+            log_message(f"RX handle={handle} command=${inner:02X}", flush=True)
+        try:
+            if session is None:
+                raise QDOSError(-6)
+            if inner == 0x04:
+                pool.close_handle(handle)
+                reply = status(0)
+            else:
+                if inner == 0x20:
+                    pool.check_directory_conversion(session)
+                packet = PacketPort(request)
+                serve_one(packet, session, trace=trace)
+                reply = bytes(packet.output)
+        except (OSError, ValueError, QDOSError) as exc:
+            reply = status(error_code(exc))
+            if inner in (0x12, 0x13):
+                reply += bytes(2)
+    else:
+        # V2.31 and earlier clients retain their original single-session wire
+        # operations. They cannot mix channels with a V2.32 client.
+        packet = PrefixPort(bytes((cmd,)), port)
+        serve_one(packet, pool.legacy, trace, reply_delay, byte_delay)
+        return
+    write_reply(port, reply, reply_delay, byte_delay)
+
+
+class PrefixPort:
+    def __init__(self, prefix, port):
+        self.prefix = bytearray(prefix)
+        self.port = port
+
+    def read(self, count):
+        if self.prefix:
+            out = bytes(self.prefix[:count])
+            del self.prefix[:count]
+            return out
+        return self.port.read(count)
+
+    def write(self, data):
+        return self.port.write(data)
+
+
+def serve_one(port, session, trace=False, reply_delay=0, byte_delay=0):
+    """Consume one complete request; errors retain each command's reply shape."""
+    if isinstance(session, SessionPool):
+        return serve_pool(port, session, trace, reply_delay, byte_delay)
+    cmd = read_exact(port, 1)[0]
+    if cmd == ord("~"):
+        token = read_ready_probe(port)
+        if token is not None:
+            # No SNL channel is active when the driver sends this probe.
+            # Release any stale host session left by a previous QL reset.
+            session.close()
+            write_reply(port, READY_REPLY + token + b"\n", reply_delay, byte_delay)
+            if trace:
+                log_message(f"SNL READY token={token.decode('ascii')}", flush=True)
+        return
+    if trace:
+        names = {0x11: "OPEN", 0x12: "READ", 0x13: "WRITE", 0x04: "CLOSE",
+                 0x15: "READ HEADER", 0x16: "SET HEADER", 0x17: "FLUSH", 0x18: "MEDIUM INFO",
+                 0x19: "FILE DATE", 0x1C: "FILE VERSION", 0x1D: "EXTENDED INFO",
+                 0x1E: "RENAME", 0x1F: "TRUNCATE", 0x20: "MAKE DIRECTORY"}
+    if trace:
+        log_message(f"RX command=${cmd:02X} {names.get(cmd, 'UNKNOWN')}", flush=True)
+    if cmd == 0x11:
+        drive, mode, length = read_exact(port, 3)
+        name = read_exact(port, length)
+        if trace:
+            log_message(f"  drive={drive} mode={mode} name_length={length} name={name!r}", flush=True)
+        try:
+            if mode == 255:  # QDOS directory DELETE uses OPEN mode -1.
+                session.delete(drive, name)
+                reply = status(0)
+            else:
+                size = session.open(drive, mode, name)
+                reply = status(0) + struct.pack(">I", size)
+        except (OSError, ValueError, UnicodeError, KeyError, QDOSError) as exc:
+            reply = status(error_code(exc))
+    elif cmd in (0x12, 0x13):
+        offset, count = struct.unpack(">IH", read_exact(port, 6))
+        if trace:
+            log_message(f"  offset={offset} count={count}", flush=True)
+        # Consume the entire write frame even when rejecting it.
+        data = read_exact(port, count) if cmd == 0x13 else None
+        try:
+            if cmd == 0x12:
+                data = session.read(offset, count)
+                reply = status(0 if len(data) == count else EF) + struct.pack(">H", len(data)) + data
+            else:
+                actual = session.write(offset, data)
+                reply = status(0 if actual == count else DF) + struct.pack(">H", actual)
+        except (OSError, ValueError, QDOSError) as exc:
+            reply = status(error_code(exc)) + b"\x00\x00"
+    elif cmd == 0x20:
+        key = struct.unpack(">I", read_exact(port, 4))[0]
+        try:
+            reply = status(0) + struct.pack(">I", session.make_directory(key))
+        except (OSError, ValueError, UnicodeError, KeyError, QDOSError) as exc:
+            reply = status(error_code(exc))
+    elif cmd in (0x1E, 0x1F):
+        if cmd == 0x1E:
+            length = read_exact(port, 1)[0]
+            name = read_exact(port, length)
+        else:
+            offset = struct.unpack(">I", read_exact(port, 4))[0]
+        try:
+            if cmd == 0x1E:
+                session.rename(name)
+            else:
+                session.truncate(offset)
+            reply = status(0)
+        except (OSError, ValueError, UnicodeError, QDOSError) as exc:
+            reply = status(error_code(exc))
+    elif cmd in (0x19, 0x1C, 0x1D):
+        # Consume request before validation; errors contain status only.
+        value = struct.unpack(">I", read_exact(port, 4))[0]
+        selector = read_exact(port, 1)[0] if cmd == 0x19 else None
+        try:
+            if cmd == 0x19:
+                reply = status(0) + struct.pack(">I", session.file_date(value, selector))
+            elif cmd == 0x1C:
+                reply = status(0) + struct.pack(">I", session.file_version(value))
+            else:
+                reply = status(0) + session.extended_info(value)
+        except (OSError, ValueError, QDOSError) as exc:
+            reply = status(error_code(exc))
+    elif cmd in (0x04, 0x15, 0x16, 0x17, 0x18):
+        data = read_exact(port, 14) if cmd == 0x16 else None
+        try:
+            if cmd == 0x04:
+                session.close()
+                reply = status(0)
+            elif cmd == 0x15:
+                reply = status(0) + session.read_header()
+            elif cmd == 0x16:
+                session.set_header(data)
+                reply = status(0)
+            elif cmd == 0x18:
+                reply = status(0) + session.medium_info()
+            else:
+                session.flush()
+                reply = status(0)
+        except (OSError, ValueError, QDOSError) as exc:
+            reply = status(error_code(exc))
+    else:
+        # Stray terminal/transfer bytes are not requests. An unsolicited error
+        # here would be mistaken for the response to the next valid OPEN.
+        if trace:
+            log_message(f"DROP unknown command=${cmd:02X}; no reply", flush=True)
+        return
+    code = reply[0] if reply[0] < 128 else reply[0] - 256
+    if trace:
+        log_message(f"TX command=${cmd:02X} status=${reply[0]:02X} ({code}) reply_bytes={len(reply)}", flush=True)
+    if cmd == 0x11:
+        if trace:
+            log_message(f"  OPEN reply wire: {reply.hex(' ')}", flush=True)
+    elif cmd in (0x12, 0x13):
+        if trace:
+            log_message(f"  Reply header: {reply[:3].hex(' ')}", flush=True)
+    write_reply(port, reply, reply_delay=reply_delay, byte_delay=byte_delay)
+    if trace:
+        log_message(f"Reply written for command=${cmd:02X}", flush=True)
+
+
+def serve_link_test(port, reply_delay=0, byte_delay=0):
+    """Standalone control test; deliberately separate from the file protocol."""
+    cmd = read_exact(port, 1)
+    if cmd != b"~":
+        log_message(f"LINK TEST ignored ${cmd[0]:02X}", flush=True)
+        return
+    reply = b"\x00\x00\x00\x00\x17"
+    log_message("LINK TEST request received; reply: 00 00 00 00 17", flush=True)
+    write_reply(port, reply, reply_delay=reply_delay, byte_delay=byte_delay)
+    log_message("LINK TEST reply written", flush=True)
+
+
+def load_config():
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH) as f:
+            return json.load(f)
+    return {"serial_port": "/dev/ttyUSB0", "baud_rate": 9600, "drives": {"1": "./drive1"}}
+
+
+def serial_settings(config):
+    # Original QL requires >=1.5 stop bits when receiving at 9600 baud.
+    stop_bits = config.get("stop_bits", 2)
+    if stop_bits not in (1, 1.5, 2):
+        raise ValueError("stop_bits must be 1, 1.5 or 2")
+    return {"baudrate": config.get("baud_rate", 9600), "bytesize": 8,
+            "parity": "N", "stopbits": stop_bits, "timeout": None,
+            "xonxoff": False, "rtscts": config.get("rtscts", False)}
+
+
+def main():
+    import serial
+    config = load_config()
+    port, baud = config.get("serial_port", "/dev/ttyUSB0"), config.get("baud_rate", 9600)
+    session = SessionPool(config.get("drives", {}), config.get("channel_stats", True))
+    settings = serial_settings(config)
+    reply_delay = float(config.get("reply_delay_ms", 0)) / 1000
+    byte_delay = float(config.get("inter_byte_delay_ms", 0)) / 1000
+    if reply_delay < 0 or byte_delay < 0:
+        raise ValueError("Serial reply delays must be nonnegative")
+    trace = config.get("trace", False)
+    log_message(f"SNL protocol v2 daemon on {port} at {baud} baud; drives: {list(session.drives)}", flush=True)
+    if trace:
+        log_message(f"Script: {Path(__file__).resolve()}; config: {Path(CONFIG_PATH).resolve()}; trace={trace}", flush=True)
+    log_message(f"Serial: 8 data bits, no parity, {settings['stopbits']} stop bits; rtscts={settings['rtscts']}", flush=True)
+    log_message("Readiness handshake: enabled", flush=True)
+    log_message(f"Block limits: READ {MAX_READ_BLOCK} bytes, WRITE {MAX_BLOCK} bytes", flush=True)
+    if trace or reply_delay or byte_delay:
+        log_message(f"Reply pacing: initial={reply_delay * 1000:g} ms, between bytes={byte_delay * 1000:g} ms", flush=True)
+    try:
+        with serial.Serial(port, **settings) as ser:
+            if "--link-test" in sys.argv[1:]:
+                log_message("LINK TEST ONLY: waiting for '~'; do not install SNL on the QL", flush=True)
+                while True:
+                    serve_link_test(ser, reply_delay=reply_delay, byte_delay=byte_delay)
+            else:
+                while True:
+                    serve_one(ser, session, trace=trace, reply_delay=reply_delay, byte_delay=byte_delay)
+    except KeyboardInterrupt:
+        pass
+    except (OSError, EOFError, serial.SerialException) as exc:
+        log_message(f"Serial error: {exc}", file=sys.stderr)
+    finally:
+        session.close_all()
+
+
+if __name__ == "__main__":
+    main()

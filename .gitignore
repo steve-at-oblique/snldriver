@@ -17,3 +17,15 @@ __pycache__/
 
 # Local ROM images and emulator configuration used for diagnostics
 /diagnostics/
+
+/SPECIFICATION.md
+/SourceCodeStandards.md
+/SNL-Banked-Storage.md
+/SNL-v2.42.md
+/SNL-Compact.md
+
+# Local build history
+/docs/driver_sizes.csv
+
+# Local release notes
+/PROGRESS.md

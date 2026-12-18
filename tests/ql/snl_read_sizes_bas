@@ -1,0 +1,27 @@
+10 REMark SNL read sizes on SMSQ/E. Use a new short prefix each run.
+20 INPUT "New local SNL prefix (e.g. snl5_rs1_): ";pref$
+30 p=ALCHP(4128)
+40 IF p=0 THEN PRINT "Not enough memory": STOP
+50 b=p+16
+60 FOR n=512,513,768,1024,1536,2048,2560,3072,3584,3840,4094,4095
+70   f$=pref$&n
+80   PRINT "Saving ";f$;" (";n;" bytes)"
+90   FOR i=0 TO n-1: POKE b+i,i MOD 256
+100   SBYTES f$,b,n
+110   FOR i=0 TO 15: POKE p+i,165: POKE b+n+i,165
+120   FOR r=1 TO 3
+130     PRINT "Reading ";n;" bytes, pass ";r
+140     FOR i=0 TO n-1: POKE b+i,255-(i MOD 256)
+150     LBYTES f$,b
+160     FOR i=0 TO 15
+170       IF PEEK(p+i)<>165 OR PEEK(b+n+i)<>165 THEN PRINT "Guard error": GO TO 260
+180     END FOR i
+190     FOR i=0 TO n-1
+200       IF PEEK(b+i)<>(i MOD 256) THEN PRINT "Mismatch at offset ";i: GO TO 260
+210     END FOR i
+220   END FOR r
+230   PRINT "PASS ";n
+240 END FOR n
+250 PRINT "All sizes passed"
+260 RECHP p
+270 REMark Files retained. After a read error retry with GO TO 130.

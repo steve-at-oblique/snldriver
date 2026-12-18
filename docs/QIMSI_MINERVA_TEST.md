@@ -1,7 +1,7 @@
 # V2.41: QIMSI Gold USB under Minerva4Q68
 
-The source and supplied `bin/snldriver241_bin` are V2.41. The binary is
-5,314 bytes. Minerva-specific hardware results below identify the versions
+The [V2.41 driver](https://github.com/steve-at-oblique/snldriver/blob/a88c2f4a5958db8e9eabd59f56ba3fead694b4ac/bin/snldriver241_bin) is available in the repository history.
+Minerva-specific hardware results below identify the versions
 actually tested; V2.41 Minerva regression results have not yet been reported.
 No daemon protocol or configuration change is required. The separately tested daemon shutdown logging fix remains compatible.
 V2.37 passed installation/DIR, channel diagnostic revision 5, binary round

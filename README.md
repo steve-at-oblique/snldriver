@@ -1,278 +1,283 @@
-# SNL — Serial Network Link for the Sinclair QL
+# SNL 2.5.0 — Serial Network Link for the Sinclair QL
 
-SNL lets a Sinclair QL load, save and run files directly from folders on
-another computer over serial or USB serial. Use familiar QL commands while
-the host's Python daemon handles storage. Files are immediately available
-from both computers, without copying them into an SD-card container.
+SNL lets you use up to eight folders on another computer as QL drives
+`snl1_` through `snl8_`. You can load programs, save files and copy
+between drives using the usual QL commands. The folders can be local or
+on a mounted network share. You can also [browse WIN and MDV images](#using-win-and-mdv-images)
+and copy files out of them.
 
-The current release is **v2.41**. The supplied
-[snldriver241_bin](bin/snldriver241_bin) is 5,314 bytes.
+You need the [SNL driver](bin/snldriver2_5_0_bin) on the QL and the
+[SNL daemon](snl_serial_w2k) on the computer that stores your files
+(the host). SNL uses SER2. SER1 remains available for a keyboard or
+another serial device.
 
-## Features
+**Upgrading from 2.41?** Keep your existing `snl_config.json`. Stop the
+old daemon and start `snl_serial_w2k` from the same folder. Reset the QL
+and [load the new driver](#2-install-the-ql-driver). Update your BOOT
+file if it loads the old driver.
 
-- BASIC LOAD/SAVE, binary LBYTES/SBYTES, executable loading and DELETE.
-- Multiple open channels, including SNL-to-SNL COPY/WCOPY, Unzip and
-  assembly with include files. Each channel has its own 512-byte buffer.
-- Bulk reads and writes, read-ahead caching and batched request headers.
-- Level-2 subdirectories, directory creation, directory listings and prefix
-  filtering, such as `DIR snl6_s`. Ordinary OPEN on a drive root is supported
-  for applications that check their destination directory.
-- Rename and truncate.
-- QDOS file headers, including short header reads used by older applications,
-  file dates/timestamps, file-version query/set and extended medium information.
-  QL Unzip can restore archived file dates.
-- Case-insensitive filename lookup that preserves the stored spelling.
-- Up to eight drive mappings, each pointing to a host folder. Mounted
-  network shares can be used just like local folders.
-- Recovery from a missed daemon startup: start the daemon and retry the
-  failed command.
-- Timestamped daemon output and optional OPEN/CLOSE statistics showing
-  current and peak channel counts.
+## 1. Set up the host
 
-The QL can load its monitor and assembler through SNL, assemble the SNL
-source, and save the resulting binary directly onto the host or a shared
-network folder.
+Install Python 3 and pyserial. Linux is the tested host platform. Windows
+support is experimental, especially when renaming open files. Open a terminal in the SNL folder containing
+`snl_serial_w2k`. Run all host commands from that folder.
 
-Measured QIMSI Gold USB throughput reached **512 KiB/s writing** and
-**131.3 KiB/s reading** under Minerva4Q68 using direct transmission. Earlier
-SMSQ/E measurements were **128 KiB/s writing** and **85.3 KiB/s reading**.
-See [throughput measurements](docs/THROUGHPUT.md) for the tested versions,
-benchmark conditions and detailed results.
+| QL connection | Configuration to copy | Linux port example | RTS/CTS |
+|---|---|---|---|
+| Original 128K QL with QDOS, SER2 and a USB-to-serial adapter | [snl_configUSB0.json](snl_configUSB0.json) | `/dev/ttyUSB0` | On |
+| QIMSI Gold with SMSQ/E or Minerva4Q68 over USB | [snl_configACM0.json](snl_configACM0.json) | `/dev/ttyACM0` | Off |
 
-## Supported systems
+For the original QL, use a cable with hardware handshaking and set both
+ends to 9600 baud, eight data bits, no parity and two stop bits. For
+QIMSI Gold, leave the USB settings in the example file unchanged apart
+from the port name. Minerva4Q68 requires native SER2 USB support and
+QIMSI Gold firmware v1.20 or later.
 
-The driver has been hardware-tested on:
+### Configure the drives
 
-| QL system | Connection | Notes |
-| --- | --- | --- |
-| Stock 128K QL with QDOS | Built-in SER2 | Toolkit II adds commands used by the extended file-operation tests. |
-| QIMSI Gold with SMSQ/E | USB serial | Uses the native USB serial driver. |
-| QIMSI Gold with Minerva4Q68 | USB serial | Uses direct transmit and automatically configures the receive buffer; no manual SER_BUFF command is needed. |
+For a first installation, copy the configuration for your connection to
+`snl_config.json`. Edit `serial_port` to match your host. On Windows, look
+up the COM port in Device Manager and use a name such as `COM3`.
 
-Minerva4Q68 support targets its Minerva 1.98-based build with native SER2
-USB support, on QIMSI Gold firmware v1.20 or newer. Other Minerva
-configurations remain unverified. See the [Minerva guide](docs/QIMSI_MINERVA_TEST.md)
-for the supported configuration and hardware results.
+The examples map `snl1_` through `snl6_` to folders named `drive1` through
+`drive6`. The startup commands below create these folders. To use existing
+folders instead, edit the `drives` entries. For example, to keep `snl1_`
+local and put `snl8_` on a network share, replace the value of `drives`
+with this object, keeping the other settings intact.
 
-Possible hosts include Windows PCs, Linux PCs and Raspberry Pi systems
-running Linux. Host-side hardware testing has used Linux; Windows and
-Raspberry Pi operation still require validation. Windows RENAME of an open
-file is a known compatibility concern.
-
-## Host setup
-
-Install Python 3 and pyserial. Run the daemon from the repository root so it
-finds `snl_config.json`. Choose the configuration for your connection, then
-edit its serial port and drive paths:
-
-| Connection | Linux / Raspberry Pi OS example | Windows example | Configuration | RTS/CTS |
-| --- | --- | --- | --- | --- |
-| Stock QL SER2 through a USB-to-serial adapter | `/dev/ttyUSB0` | `COM3` | `snl_configUSB0.json` | Enabled |
-| QIMSI Gold USB serial | `/dev/ttyACM0` | `COM3` | `snl_configACM0.json` | Disabled |
-
-These port names are examples. Use the device assigned to your adapter;
-on Windows, check Device Manager for its COM port. Windows may require a
-USB device driver.
-
-### Linux and Raspberry Pi OS
-
-Install pyserial using your Python environment or system package manager.
-Choose one configuration:
-
-```sh
-# Stock QL serial adapter:
-cp snl_configUSB0.json snl_config.json
-
-# Or QIMSI Gold USB:
-cp snl_configACM0.json snl_config.json
+```json
+{
+  "1": "./drive1",
+  "8": "/mnt/documents/ql"
+}
 ```
 
-Create the mapped directories and start the daemon:
+Mount the share on the host first. Use its filesystem path, such as
+`/mnt/documents/ql`. SNL cannot open an `smb://` URL. The user running
+the daemon needs permission to access each folder. Relative paths start
+in the folder where you launch the daemon. Use full paths instead of
+`~`. On Windows, forward slashes work in JSON, for example `C:/QL/drive1`.
+
+### Start the daemon
+
+If you need to [send the driver over SER2](#install-over-ser2-on-an-original-ql),
+complete that transfer before starting the daemon. Only one program can
+use the host serial port at a time.
+
+**Linux** — Install pyserial through your package manager or Python
+environment, then run
 
 ```sh
 mkdir -p drive1 drive2 drive3 drive4 drive5 drive6
-python3 -u snl_serial
+python3 -u snl_serial_w2k
 ```
 
-### Windows (PowerShell)
-
-Install pyserial:
-
-```powershell
-py -m pip install pyserial
-```
-
-Choose one configuration:
-
-```powershell
-# Stock QL serial adapter:
-Copy-Item snl_configUSB0.json snl_config.json
-
-# Or QIMSI Gold USB:
-Copy-Item snl_configACM0.json snl_config.json
-```
-
-Edit `serial_port` to the assigned port, such as `COM3`. Create the mapped
-directories and start the daemon:
+**Windows PowerShell** — Install pyserial once with `py -m pip install pyserial`,
+then run
 
 ```powershell
 New-Item -ItemType Directory -Force -Path drive1,drive2,drive3,drive4,drive5,drive6
-py -u snl_serial
+py -u snl_serial_w2k
 ```
 
-If your installation uses `python` instead of `py`, substitute that command.
+Leave the daemon running while you use SNL. After changing the
+configuration, close any open SNL files, press Ctrl-C in the host terminal
+and start the daemon again.
 
-### Drive mappings and network shares
+## 2. Install the QL driver
 
-The example configurations map `snl1_` through `snl6_` to folders `drive1`
-through `drive6`. Add entries for additional drives, up to `snl8_`. Each
-mapped directory must exist before it is used.
+Choose **one** of the following methods. Reset the QL before replacing
+an installed driver.
 
-Relative paths are resolved from the directory where you start the daemon.
-A leading `~` is not expanded. For absolute Windows paths in JSON, use
-forward slashes (`C:/QL/drive1`) or escape backslashes (`C:\\QL\\drive1`).
+### Install from a QL drive
 
-A network share must be accessible through a filesystem path on the host;
-SNL does not interpret `smb://` URLs. For example, if a share is mounted at
-`/mnt/documents`, an entry can map its QL folder directly:
-
-```json
-"8": "/mnt/documents/ql"
-```
-
-A drive mapping may also point to a symbolic link to that mounted folder.
-The daemon resolves the link when it loads the mapping. Use a host account
-that can access the share. Files saved there from a Mac or PC are immediately
-available through SNL, and files saved by the QL are available on the share.
-
-### Serial settings and logging
-
-For built-in QL serial, use **9600 baud, eight data bits, no parity, two stop
-bits and RTS/CTS hardware flow control**. The cable must carry the handshake
-signals. QIMSI USB uses RTS/CTS off; the example baud and stop-bit settings
-do not determine its USB transfer speed.
-
-The daemon reserves its serial device. Stop it before using that same device
-for bootstrapping or another program. Restart it after configuration changes.
-
-`channel_stats` defaults to true and reports OPEN/CLOSE events plus current
-and peak channel counts. Set `trace` to true for detailed protocol diagnostics.
-Every output line carries the host-local date and time as
-`MM/DD/YYYY HH:MM:SS.mmm`. Ctrl-C closes sessions and prints a summary.
-
-## QL installation and use
-
-Load the supplied binary into reserved memory and install it with CALL:
+Copy `snldriver2_5_0_bin` from the `bin` folder to a drive the QL can
+already access. Substitute your drive name for `win1_` below.
+On SMSQ/E or with Toolkit II, enter
 
 ```basic
-base=RESPR(6000)
-LBYTES win1_snldriver241_bin,base
+LRESPR win1_snldriver2_5_0_bin
+```
+
+On stock QDOS, enter
+
+```basic
+BAUD 9600
+base=RESPR(7000)
+LBYTES win1_snldriver2_5_0_bin,base
 CALL base
 ```
 
-Substitute the device where you stored the binary. These lines can also go
-in your SuperBASIC BOOT program. With Toolkit II, you can instead use:
+Once this works, you can add the appropriate commands to your BOOT file.
+
+### Install over SER2 on an original QL
+
+If the QL has no other storage, stop the daemon and reset the QL. Enter
 
 ```basic
-LRESPR win1_snldriver241_bin
+BAUD 9600
+base=RESPR(7000)
+LBYTES SER2H,base
 ```
 
-For direct serial delivery of the binary, see the
-[binary bootstrap guide](docs/BINARY_BOOTSTRAP.md). Its host transfer tool is
-`python3 tools/qltransfer_bin your_binary` (`py` on Windows). Reserve space
-for the actual binary length plus at least 14 bytes when using serial LBYTES.
-
-Reset before replacing an installed driver; SNL owns SER2 until reset.
-Start the daemon before accessing files. If it was not started, start it and
-retry the failed command without reinstalling SNL.
-
-Examples:
-
-```basic
-DIR snl3_
-DIR snl6_s
-LOAD snl3_program_bas
-SAVE snl3_newprogram_bas
-LBYTES snl1_data_bin,base
-COPY snl1_program_bas TO snl2_program_bas
-DELETE snl3_newprogram_bas
-EXEC snl1_monitor
-```
-
-Directories use QDOS underscore notation, for example `snl1_games_`.
-Toolkit II provides commands such as MAKE_DIR and directory navigation on
-stock QDOS. See [directory usage](docs/LEVEL2_DIRECTORIES.md).
-
-Dots are literal filename characters; SNL does not translate dots to
-underscores. Quote filenames where required by SuperBASIC syntax.
-
-## Files, headers and backups
-
-SNL stores ordinary payload files on the host. Their QDOS metadata is kept
-in a hidden `.snl_headers` directory alongside them. Include that directory
-in backups, and move or rename the corresponding metadata when manually
-moving or renaming files on the host.
-
-The daemon also understands 30- and 44-byte emulator wrappers, allowing
-files extracted by QL Unzip in sQLux to be used by the physical QL.
-
-Use normal QDOS/Toolkit II COPY or WCOPY to preserve headers when moving
-files between QL devices and SNL. COPY_N omits headers. QL Zip/Unzip can
-preserve executable metadata when transferring archives through other
-operating systems.
-
-## Current limitations
-
-- FORMAT is not implemented; storage is managed by the host filesystem.
-- QDOS paths are limited to 36 characters after the device prefix.
-- Stock DIR space counts are capped at 32,767 sectors; extended counts are
-  capped at 4,294,967,295 sectors. These are reporting limits, not storage quotas.
-- A daemon or connection failure during a transfer reports an error. There is
-  no automatic replay or recovery of an interrupted binary exchange.
-- Application memory requirements still apply. Unzip and assembly with
-  include files exhausted memory in some stock 128K QL tests.
-- Running SNL inside an emulator requires a suitable serial mapping and
-  compatible ROM/driver behavior; current release validation targets physical
-  hardware.
-
-## Source, tests and documentation
-
-```text
-bin/              Release binary
-SNLdriver_asm      Self-contained QL assembly source
-snl_serial         Python serial filesystem daemon
-snl_config.json    Serial settings and drive mappings
-tools/             Host transfer and verification utilities
-tests/             Automated regression tests
-  ql/              BASIC programs for hardware tests
-  fixtures/        Sample test input
-docs/              Usage, protocol, hardware results and development notes
-reference/         Original sources and superseded experiments
-```
-
-The source assembles with Talent/Quanta Assembler 2.02. Constants are included
-in `SNLdriver_asm`; no separate include file is needed. SYM output is disabled.
-Retained reference sources are not build inputs.
-
-Run the automated suite from the repository root:
+While the QL waits, run the following on the Linux host, substituting your
+serial port if necessary.
 
 ```sh
-python3 -B -m unittest discover -s tests -t . -q
+python3 tools/qltransfer_bin bin/snldriver2_5_0_bin --port /dev/ttyUSB0
 ```
 
-On Windows, substitute `py` for `python3`. Some filesystem tests, such as
-symlink tests, may require platform-specific permissions. The tests exercise
-the daemon and an interpreter of the assembly source, including transport
-errors, register/stack handling and alignment. They complement Talent
-assembly and hardware testing.
+Wait for the QL prompt to return. If the transfer succeeded, enter
+`CALL base` on the QL and start the daemon on the host. If the transfer
+failed, reset the QL and repeat the transfer before using `CALL`.
 
-The [documentation index](docs/README.md) links to usage guides, test results,
-protocol details and historical development notes. Source attribution and
-redistribution notices remain in the assembly source; original reference
-material is under `reference/`.
+## 3. Use your SNL drives
 
-Local drive contents, Python caches and optional `build/`/`dist/` staging
-folders are ignored by Git.
+Check for the banner `SNL Device driver V2.5.0`. With the daemon running,
+list the first drive.
+
+```basic
+DIR snl1_
+```
+
+Try putting a file called `hello_bas` in the host's `drive1` folder.
+Run `DIR snl1_` again to see it. If it contains a SuperBASIC program,
+you can load it with `LOAD snl1_hello_bas`.
+
+| Task | QL command |
+|---|---|
+| List files starting with `s` | `DIR snl1_s` |
+| List a subdirectory | `DIR snl1_games_` |
+| Save the current BASIC program under a new name | `SAVE snl1_demo_bas` |
+| Copy a file between drives | `COPY snl1_demo_bas TO snl2_demo_bas` |
+| Run an executable | `EXEC snl1_monitor` |
+| Delete the copy | `DELETE snl2_demo_bas` |
+
+Use underscores for QDOS directories. Dots in host filenames stay literal.
+Quote names when required by SuperBASIC. Keep paths within 36 characters
+after the device prefix. On stock QDOS, Toolkit II adds commands such as
+`MAKE_DIR`. See [working with directories](docs/LEVEL2_DIRECTORIES.md).
+
+### Using WIN and MDV images
+
+SNL opens QLWA hard disk images (`.win` or `_win`) and QLAY Microdrive
+images (`.mdv` or `_mdv`) as **read-only directories**. You can list
+their contents and load programs directly. To edit a file, copy it to a
+writable drive first.
+
+#### Browse images in a folder
+
+**QL Files** shows MDV images as directories. Double-click an image to
+browse the files inside it.
+
+Using the sample drive mappings, put `system_win` and `games_mdv` in the
+host's `drive1` folder. On the QL, list the folder and then each image.
+
+```basic
+DIR snl1_
+DIR snl1_system_win_
+DIR snl1_games_mdv_
+```
+
+Append the filename shown by `DIR` after the image name and underscore.
+For example, if the WIN image contains `boot` and the MDV image contains
+`demo_bas`, you can copy both files to `snl2_` and load the BASIC program.
+
+```basic
+COPY snl1_system_win_boot TO snl2_winboot
+COPY snl1_games_mdv_demo_bas TO snl2_demo_bas
+LOAD snl2_demo_bas
+```
+
+Keep the spelling of the image filename. For example, if the host file
+is named `games.mdv`, use `DIR "snl1_games.mdv_"`.
+
+#### Give a WIN image its own drive
+
+You can also map a WIN image directly to an SNL drive. For example,
+add a `"7"` entry to `drives` in `snl_config.json`. Here is an example
+of the `drives` object with a writable folder and a read-only WIN image.
+
+```json
+{
+  "2": "./drive2",
+  "7": "/home/steve/QLWA.WIN"
+}
+```
+
+Keep your other drive entries, substitute the path to your image and
+restart the daemon. If the image contains `boot`, you can copy it directly
+from `snl7_` to the writable folder.
+
+```basic
+DIR snl7_
+COPY snl7_boot TO snl2_bootcopy
+```
+
+Direct drive mapping is available only for WIN images. For MDV images,
+map the folder containing the image and use the image name as shown above.
+
+### Copying and backing up files
+
+Use `COPY` or `WCOPY` to preserve QDOS headers. `COPY_N` omits them.
+When backing up or moving files on the host, include the hidden
+`.snl_headers` folder alongside the files. It holds information such as
+file type, dates and executable data space. QL Zip and Unzip can also
+preserve this information when moving files between operating systems.
+
+## Troubleshooting
+
+**Transmission error or no response to DIR**
+
+Check that the daemon is running on the correct port and that no other
+program is using it. On the original QL, check the handshake wires and
+`BAUD 9600`. If the daemon stopped, restart it and retry `DIR snl1_`.
+You can usually continue without resetting the QL.
+
+**Small files work but larger transfers fail**
+
+Check the host command. SNL 2.5.0 uses `snl_serial_w2k` for larger
+transfers. Stop the older `snl_serial` daemon before starting it.
+
+**A copy stopped halfway through**
+
+Restart the daemon if needed and check the destination. An interrupted
+copy can leave a partial file. Repeat the copy to a fresh name and
+verify it before deleting the source.
+
+**A drive is missing or a network folder looks empty**
+
+Check the drive number and folder path in `snl_config.json`. On the host,
+confirm the share is mounted and you can list the folder from the account
+running the daemon. Restart the daemon after changing a mapping.
+
+**An image appears as a file or some entries are missing**
+
+Check the image format and filename ending. Renaming a file does not
+convert its format. The 36-character QDOS limit includes the image name,
+the separating underscore and the filename inside the image. Shorten the
+image name or map a WIN image directly to a drive to make more room.
+
+**The QIMSI Gold banner says `SNL SER2 unrecognised build - native I/O`**
+
+SNL has selected the operating system's serial routines. You can use the
+drives normally, though transfers may be slower. On supported SMSQ/E 3.43
+systems, `SNL SER2 direct TX + ring RX + fast IRQ enabled` confirms full
+acceleration. Minerva4Q68 configures its receive buffer automatically.
+
+**An executable no longer runs after a host-side copy**
+
+Check that you copied its QDOS metadata. Try transferring it again with
+QL `COPY` or a QL Zip archive.
+
+**Out of memory on a 128K QL**
+
+Close unused channels and unload other programs. Applications such as
+Unzip may need more free memory than is available.
+
+**Need more detail?** Set `"trace": true` in `snl_config.json`, restart
+the daemon and repeat the failing command. Check the host terminal for
+the error, then turn tracing off and restart the daemon.
 
 ## Related Projects
 

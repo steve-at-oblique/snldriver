@@ -172,7 +172,7 @@ class QimsiProfileTests(unittest.TestCase):
                   "snl_phas": 1, "snl_cnt": 2, "snl_call": 1,
                   "snl_serp": 4, "snl_txp": 4, "snl_buf": 4,
                   "snl_base": 4, "snl_len": 2, "snl_err": 2,
-                  "snl_hand": 4, "snl_tick": 2}
+                  "snl_hand": 4, "snl_tick": 2, "snl_wide": 1, "snl_wbig": 1}
         used = set()
         for name, width in widths.items():
             offset = symbols[name]

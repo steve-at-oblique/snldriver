@@ -1,5 +1,6 @@
 """Metadata protocol contracts, persistence and host-clock policy."""
 import datetime
+import os
 import struct
 import unittest
 from types import SimpleNamespace
@@ -92,11 +93,20 @@ class MetadataTests(unittest.TestCase):
         self.open(mode=1)
         self.assertEqual(self.date(selector=2), self.value(456))
 
-    def test_missing_metadata_dates_are_unset_and_no_linux_fallback(self):
-        (self.root / "test_bas").write_bytes(b"outside")
+    def test_missing_metadata_uses_host_local_modification_time(self):
+        path = self.root / "test_bas"
+        path.write_bytes(b"outside")
+        modified = datetime.datetime(2024, 7, 15, 12, 34, 56)
+        stamp = modified.timestamp()
+        os.utime(path, (stamp, stamp))
+        expected = int((modified - datetime.datetime(1961, 1, 1)).total_seconds())
+
         self.open(mode=1)
-        self.assertEqual(self.date(), self.value(0))
+        self.assertEqual(self.date(), self.value(expected))
+        self.assertEqual(self.date(selector=2), self.value(0))
         self.assertEqual(self.version(), self.value(0))
+        self.request(b"\x04")
+        self.assertEqual(path.stat().st_mtime, stamp)
         self.assertFalse((self.root / ".snl_headers").exists())
 
     def test_wrappers_preserve_payload_and_attributes_with_metadata(self):

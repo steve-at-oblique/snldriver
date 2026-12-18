@@ -1,5 +1,11 @@
 ; ============================================================================
 ; SNL serial filesystem driver
+; File:         SNLdriver_asm
+; Author:       Steve Jennen
+; License:      BSD 2-Clause for original contributions. See notices below.
+; Description:  Install the SNL directory device and serve QDOS file operations.
+; Dependencies: Motorola 68000, QDOS or supported SMSQ/E, SER2 and SNL protocol v2.
+; Build:        make generates version.inc for vasmm68k_mot.
 ; ============================================================================
 ;
 ; SPDX-License-Identifier: BSD-2-Clause
@@ -30,20 +36,6 @@
 ;
 ; Applies to Steve Jennen's original contributions. Existing third-party
 ; copyright and redistribution notices are retained at the end of this file.
-;
-; Version       : 2.41 (ordinary root directory opens)
-; Wire protocol : SNL v2, with readiness handshake and directory support
-; Target        : Sinclair QL / Motorola 68000 instruction set
-; Assembler     : Talent/Quanta Assembler 2.02
-;
-; This is the self-contained assembly source. Constants are included below;
-; no INCLUDE file or SYM output is needed when assembling through SNL.
-;
-; Assembly conventions:
-;   - Keep labels within eight characters.
-;   - Talent treats dots and underscores as equivalent in symbol names.
-;   - Put an instruction or directive on every label line.
-;   - Message lengths exclude alignment padding; update counts if text changes.
 ;
 ; See docs/SERIAL_OPEN.md for protocol details, supported calls and test history.
 ; Original source attribution and redistribution notices are retained below.
@@ -141,38 +133,52 @@ qimsi_id equ      21                        ; SMSQ/E sys.mqig: QIMSI Gold
 
 sv_fslst equ      $140                      ; pointer to list of file channel definitions
 
-; SYM output disabled for builds over SNL
+UT_MTEXT equ    $d0                             ; QDOS message output vector
 
-; ----------------------------------------------------------------------------
-; Entry point and installation banner
-; ----------------------------------------------------------------------------
+;------------------------------------------------------------------------------
+; snl_start
+;
+; Install the resident driver and report its version once registration succeeds.
+; Input:     None. Enter at the first byte of the loaded binary.
+; Output:    d0.l = QDOS status. Z set on success.
+; Preserves: d1-d3/a0-a4 through init and the success message.
+; Modifies:  d0, CCR. Failure diagnostics use the existing debug convention.
+; Ownership: Job zero retains SER2 and the driver linkage until reset.
+;------------------------------------------------------------------------------
 
-         bsr      init
-         tst.l    d0
-         bne      boot_err
-         movem.l  d0-d3/a0-a3,-(a7)
-         suba.l   a0,a0                     ; default console, as in original banner
-         lea      banner,a1
-         move.w   $D0,a2                    ; UT.MTEXT / UT.WTEXT
-         jsr      (a2)
-         movem.l  (a7)+,d0-d3/a0-a3
-         tst.l    d0                        ; retain installation result
-         rts
-boot_err bsr      dbg_boot
-         tst.l    d0
-         rts
+snl_start:
+        bsr     init
+        tst.l   d0
+        bne     boot_err
+        movem.l d0-d3/a0-a3,-(a7)
+        suba.l  a0,a0                           ; Default console
+        lea     banner(pc),a1
+        move.w  UT_MTEXT.w,a2
+        jsr     (a2)
+        movem.l (a7)+,d0-d3/a0-a3
+        tst.l   d0                              ; Return the installation status
+        rts
 
-banner   dc.w     67                        ; text bytes only; exclude Talent alignment padding
-         dc.b     'SNL Device driver V2.41 - BSD-2-Clause',10
-         dc.b     'Copyright 2026 Steve Jennen',10
-ban_end  equ      *
-         dc.b     0                         ; word alignment
+boot_err:
+        bsr     dbg_boot
+        tst.l   d0
+        rts
+
+banner:
+        dc.w    banner_end-banner_text
+banner_text:
+        dc.b    'SNL Device driver V'
+        include 'version.inc'
+        dc.b    ' - BSD-2-Clause',10
+        dc.b    'Copyright 2026 Steve Jennen',10
+banner_end:
+        even                                    ; Padding is outside the QDOS string
 
 ; ----------------------------------------------------------------------------
 ; SNL per-channel state
 ; ----------------------------------------------------------------------------
 
-; Per-channel state in $70..$9D, within the common $70..$9F spare area.
+; Per-channel state in the common $70..$9F spare area.
 ; SMSQ/E owns $58..$6F: never store private state there. No slave blocks.
 
 snl_chid equ      fs_spare                  ; long: permanent serial channel ID
@@ -186,13 +192,85 @@ snl_cnt  equ      fs_spare+16               ; word: last READ/WRITE reply count
 snl_call equ      fs_spare+18               ; byte: original file I/O operation
 snl_serp equ      fs_spare+20               ; long: permanent serial CDB pointer
 snl_txp  equ      fs_spare+24               ; long: validated ROM serial transmit task
-snl_buf  equ      fs_spare+28               ; long: per-channel 512-byte heap buffer
+snl_buf  equ      fs_spare+28               ; long: per-channel read cache
 snl_base equ      fs_spare+32               ; long: payload offset of cached first byte
-snl_len  equ      fs_spare+36               ; word: valid cached bytes, 0..512
+snl_len  equ      fs_spare+36               ; word: valid cached bytes
 snl_err  equ      fs_spare+38               ; word: deferred result at end of cache
 snl_hand equ      fs_spare+40               ; long: daemon session handle
 snl_tick equ      fs_spare+44               ; word: last ROM-service frame counter
-snl_time equ      3                         ; per-byte RTC deadline in seconds
+SNL_WIDE equ    fs_spare+46                     ; Byte, read cap / 256, zero for legacy
+SNL_WBIG equ    fs_spare+47                     ; Byte, large writes permitted
+SNL_WMIN equ    512                             ; Legacy write and SER2 send limit
+SNL_WMAX equ    2048                            ; Maximum acknowledged payload
+SNL_RMIN equ    512                             ; Legacy, directory and line reads
+SER_RX_MAX equ  512                             ; Maximum bytes per IO.FSTRG call
+SMSQ_RMAX equ   4096                            ; Validated SMSQ/E ring
+MIN_RMAX equ    2048                            ; Half the Minerva receive queue
+SMSQ_CAP equ    SMSQ_RMAX>>8
+MIN_CAP  equ    MIN_RMAX>>8
+SNL_TIME equ    5                               ; RTC idle deadline in seconds
+PROFILE_OFFSET equ $61                          ; Byte in the installation linkage
+SMSQ_USB equ    1                               ; QIMSI Gold under SMSQ/E
+MIN_USB  equ    2                               ; Validated Minerva4Q68 USB
+        ifnd    SNL_LARGE
+SNL_LARGE equ   1                               ; Set to zero for baseline comparisons
+        endif
+
+; Private installation linkage. Only SNL reads this saved dispatch address.
+SNL_LINK equ    $18                             ; Directory driver access link
+SNL_SER  equ    $50                             ; Job zero's serial CDB
+TX_ENTRY equ    $64                             ; Long, zero unless verified
+TX_PORT  equ    $68                             ; Long, validated port linkage
+TX_LINK  equ    TX_PORT-SNL_LINK
+TX_CDB   equ    SNL_SER-SNL_LINK
+TX_SAVED equ    TX_ENTRY-SNL_LINK
+SMSQ_STD equ    3                               ; Native USB, legacy blocks
+SYS_VERS equ    $170
+SYS_DIRS equ    $48
+DIR_NAME equ    $24                             ; Counted name at access link
+IO_ENTRY equ    4
+IO_TAG   equ    -$1c
+SQIO_TAG equ    $5351494f
+S2RW_TAG equ    $53325257
+VER_343  equ    $332e3433
+SER2_USB equ    $1c220
+TX_STATUS equ   8
+TX_READY equ    0
+RX_EMPTY equ    1
+RX_ENABLE equ   7
+RX_DATA  equ    4
+SER1_BASE equ   $1c200
+SER_STRIDE equ  $a0
+SMS_XTOP equ    $25
+SYS_EXIL equ    $38
+IRQ_ENTRY equ   4
+IRQ_MASK equ    $0700
+STOCK_RX equ    $14
+STOCK_TX equ    $a4
+DBRA_BYTES equ  $10000
+SPD_IACT equ    $88
+SPB_CR   equ    $13
+
+; Stock SMSQ/E SPP channel, port linkage and queue fields.
+SPC_PRTY equ    $1a
+SPC_XLAT equ    $1c
+SPC_LFCR equ    $1e
+SPC_FZ   equ    $20
+SPC_IBUF equ    $28
+SPC_IOPR equ    $30                             ; Native input reactivation
+SPC_OBUF equ    $2c
+SPC_LINK equ    $3c
+SPD_BASE equ    $50
+SPD_IBUF equ    $78
+SPD_OBUF equ    $7c
+SPD_OACT equ    $89
+SPD_HAND equ    $8d
+BUF_NEXT equ    $04
+BUF_EOF  equ    $10
+BUF_END  equ    $14                             ; Exclusive ring end address
+BUF_START equ   $20                             ; First data byte after ring header
+BUF_PUT  equ    $18
+BUF_GET  equ    $1c
 
 ; fs_nblok and fs_eblok are FLAT payload position/length, no header offset.
 
@@ -211,16 +289,16 @@ init     movem.l  d1-d3/a0-a4,-(a7)
          tst.l    d0
          bne      ini_ret
          move.l   a0,a1
-         moveq    #24,d1                    ; clear through $63, including transport flags
+        moveq   #TX_PORT/4,d1                   ; Clear through saved port pointer
 ini_clr  clr.l    (a1)+
          dbra     d1,ini_clr
-         lea      dd_mdvio,a1
+         lea      dd_mdvio(pc),a1
          move.l   a1,$1C(a0)
-         lea      dd_mdvop,a1
+         lea      dd_mdvop(pc),a1
          move.l   a1,$20(a0)
-         lea      dd_mdvcl,a1
+         lea      dd_mdvcl(pc),a1
          move.l   a1,$24(a0)
-         lea      snl_ni,a1
+         lea      snl_ni(pc),a1
          move.l   a1,$34(a0)                ; FORMAT not supported
          move.l   #$28,$38(a0)              ; PDB: common fields only
          move.w   #3,$3C(a0)
@@ -237,17 +315,38 @@ ini_clr  clr.l    (a1)+
          trap     #1
          bsr      ini_prof
          bne      ini_free                  ; unsupported SMSQ/E machine: no port opened
-         cmpi.b   #2,$61(a4)
+        cmpi.b  #SMSQ_USB,PROFILE_OFFSET(a4)
+        bne     ini_check_min
+; Reject another SNL before attempting to acquire SER2. Bound the OS list walk.
+        move.l  SYS_DIRS(a0),a1
+        moveq   #63,d1
+ini_check_snl:
+        move.l  a1,d0
+        beq     ini_port
+        btst    #0,d0
+        bne     ini_conflict
+        cmpi.l  #$0003534e,DIR_NAME(a1)         ; Count 3, then 'SN'
+        bne     ini_next_dir
+        cmpi.b  #$4c,DIR_NAME+4(a1)             ; 'L'
+        beq     ini_conflict
+ini_next_dir:
+        move.l  (a1),a1
+        dbra    d1,ini_check_snl
+ini_conflict:
+        moveq   #err.iu,d0
+        bra     ini_free
+ini_check_min:
+        cmpi.b  #MIN_USB,PROFILE_OFFSET(a4)
          bne      ini_port
          bsr      ini_mbuf                  ; configure native USB queues before OPEN
          bne      ini_free
-ini_port lea      snl_ser,a0                ; original QL / Minerva transport
-         tst.b    $61(a4)
+ini_port lea      snl_ser(pc),a0                ; original QL / Minerva transport
+        tst.b   PROFILE_OFFSET(a4)
          beq      ini_open
-         lea      snl_usb,a0                ; SMSQ/E USB: raw, no flow control
-         cmpi.b   #2,$61(a4)
+         lea      snl_usb(pc),a0                ; SMSQ/E USB: raw, no flow control
+        cmpi.b  #MIN_USB,PROFILE_OFFSET(a4)
          bne      ini_open
-         lea      snl_musb,a0               ; Minerva4Q68 accepts SER2I (max 6 chars)
+         lea      snl_musb(pc),a0               ; Minerva4Q68 accepts SER2I (max 6 chars)
 ini_open moveq    #0,d1                     ; serial channel belongs to job zero
          moveq    #0,d3
          moveq    #io.open,d0
@@ -272,11 +371,16 @@ ini_open moveq    #0,d1                     ; serial channel belongs to job zero
 ; native stack, selected in ini_prof; SMSQ/E uses our private stack.
 ; Validate the Minerva SER2 linkage before bypassing the ROM-task scan.
 
-         cmpi.b   #2,$61(a4)
+        cmpi.b  #MIN_USB,PROFILE_OFFSET(a4)
          bne      ini_usb
          bsr      ini_mser
          bne      ini_drop
-ini_usb  tst.b    $61(a4)
+ini_usb cmpi.b  #SMSQ_USB,PROFILE_OFFSET(a4)
+        bne     ini_native
+        bsr     tx_select
+        bne     ini_drop
+        bra     ini_link
+ini_native tst.b PROFILE_OFFSET(a4)
          bne      ini_link                  ; $54 remains zero: no ROM transmit callback
 
 ini_host move.l   $50(a4),a1
@@ -346,7 +450,14 @@ ini_link moveq    #$13,d0                   ; installation epoch for readiness t
          moveq    #$22,d0                   ; MT.LDD
          trap     #1
          tst.l    d0
-         beq      ini_ret
+        bne     ini_drop
+        cmpi.b  #SMSQ_USB,PROFILE_OFFSET(a4)
+        bne     ini_report
+        move.l  a4,a0
+        bsr     irq_install
+ini_report:
+        bsr     tx_report
+        bra     ini_ret
 ini_drop move.l   d0,-(a7)
          move.l   $4C(a4),a0
          moveq    #io.close,d0
@@ -361,6 +472,308 @@ ini_ret  movem.l  (a7)+,d1-d3/a0-a4
          tst.l    d0
          rts
 
+;------------------------------------------------------------------------------
+; tx_select
+; Validate the already opened QIMSI SER2 channel against the stock SPP entry.
+; Input:     a0 system variables, a4 unregistered SNL linkage, profile SMSQ_USB.
+; Output:    d0.l status, Z on success. Unknown layouts retain native I/O.
+; Preserves: d2-d7/a0/a4-a6. Modifies d0-d1/a1-a3, CCR and private linkage.
+; No OS vectors change. Registration failure discards the private selection.
+;------------------------------------------------------------------------------
+tx_select:
+        move.l  SNL_SER(a4),d0
+        ble     tx_invalid
+        btst    #0,d0
+        bne     tx_invalid
+        move.l  d0,a1
+        move.l  ch_drivr(a1),d0
+        cmpi.l  #$1c,d0
+        bcs     tx_invalid
+        btst    #0,d0
+        bne     tx_invalid
+        move.l  d0,a2
+        move.l  IO_ENTRY(a2),d0
+        cmpi.l  #4,d0
+        bcs     tx_invalid
+        btst    #0,d0
+        bne     tx_invalid
+        move.l  d0,a3
+        cmpi.l  #S2RW_TAG,-4(a3)
+        beq     tx_busy
+        cmpi.l  #VER_343,SYS_VERS(a0)
+        bne     tx_standard
+        cmpi.l  #SQIO_TAG,IO_TAG(a2)
+        bne     tx_standard
+        lea     tx_signature(pc),a2
+        moveq   #(tx_signature_end-tx_signature)/2-1,d1
+tx_compare:
+        cmpm.w  (a2)+,(a3)+
+        dbne    d1,tx_compare
+        bne     tx_standard
+        move.l  SPC_LINK(a1),d1
+        ble     tx_invalid
+        btst    #0,d1
+        bne     tx_invalid
+        move.l  d1,a2
+        cmpi.l  #SER2_USB,SPD_BASE(a2)
+        bne     tx_standard
+        move.l  a2,TX_PORT(a4)
+        move.l  d0,TX_ENTRY(a4)
+        moveq   #0,d0
+        rts
+tx_standard:
+        move.b  #SMSQ_STD,PROFILE_OFFSET(a4)
+        moveq   #0,d0
+        rts
+tx_busy:
+        moveq   #err.iu,d0
+        rts
+tx_invalid:
+        moveq   #err.ni,d0
+        rts
+
+; Stock 3.43 SPP entry through both return paths, including IOB.IOX displacement.
+tx_signature:
+        dc.w    $2668,$003c,$7e01,$ce68,$001c,$e29f,$3e28,$001e
+        dc.w    $e14f,$1e28,$001b,$45e8,$0028,$4eba,$baa6,$6e02
+        dc.w    $4e75,$70f6,$4e75
+tx_signature_end:
+
+;------------------------------------------------------------------------------
+; tx_report
+; Report selected transport only after successful directory registration.
+; Input: a4 installed linkage. Preserves d0-d3/a0-a4. Modifies CCR.
+;------------------------------------------------------------------------------
+tx_report:
+        movem.l d0-d3/a0-a4,-(a7)
+        lea     tx_native_text(pc),a1
+        cmpi.b  #SMSQ_STD,PROFILE_OFFSET(a4)
+        beq     tx_print
+        cmpi.b  #SMSQ_USB,PROFILE_OFFSET(a4)
+        bne     tx_report_done
+        lea     tx_direct_text(pc),a1
+        move.l  irq_original(pc),d1
+        beq     tx_print
+        lea     irq_text(pc),a1
+tx_print:
+        suba.l  a0,a0
+        move.w  UT_MTEXT.w,a2
+        jsr     (a2)
+tx_report_done:
+        movem.l (a7)+,d0-d3/a0-a4
+        rts
+tx_direct_text:
+        dc.w    tx_direct_end-tx_direct_text-2
+        dc.b    'SNL SER2 direct TX + ring RX enabled',10
+tx_direct_end:
+        even
+irq_text:
+        dc.w    irq_text_end-irq_text-2
+        dc.b    'SNL SER2 direct TX + ring RX + fast IRQ enabled',10
+irq_text_end:
+        even
+tx_native_text:
+        dc.w    tx_native_end-tx_native_text-2
+        dc.b    'SNL SER2 unrecognised build - native I/O',10
+tx_native_end:
+        even
+
+;------------------------------------------------------------------------------
+; irq_install
+; Run after MT.LDD, when both the linkage and this binary are resident.
+; Input:     a0 installed SNL linkage on validated QIMSI Gold SMSQ/E.
+; Output:    d0.l zero. Leave the stock handler in place on any mismatch.
+; Preserves: d1-d7/a0-a6. SMS.XTOP supplies a6 and restores user context.
+; Modifies:  CCR. Mask interrupts during validation and publication only.
+;------------------------------------------------------------------------------
+irq_install:
+        moveq   #SMS_XTOP,d0
+        trap    #1
+        move.w  sr,-(a7)
+        ori.w   #IRQ_MASK,sr
+        movem.l d1-d3/a0-a4,-(a7)
+        move.l  SNL_SER(a0),a4
+        move.l  ch_drivr(a4),a2
+        move.l  IO_ENTRY(a2),d1
+        cmp.l   TX_ENTRY(a0),d1
+        bne     irq_done
+        move.l  SPC_LINK(a4),d1
+        cmp.l   TX_PORT(a0),d1
+        bne     irq_done
+        subi.l  #SER_STRIDE,d1                  ; External linkage starts at SER1
+        move.l  SYS_EXIL(a6),a1
+        moveq   #63,d2
+irq_find:
+        move.l  a1,d0
+        ble     irq_done
+        btst    #0,d0
+        bne     irq_done
+        cmp.l   d1,d0
+        beq     irq_found
+        move.l  (a1),a1
+        dbra    d2,irq_find
+        bra     irq_done
+irq_found:
+        cmpi.l  #SER1_BASE,SPD_BASE(a1)
+        bne     irq_done
+        cmpi.l  #SER2_USB,SER_STRIDE+SPD_BASE(a1)
+        bne     irq_done
+        move.l  IRQ_ENTRY(a1),d0
+        ble     irq_done
+        btst    #0,d0
+        bne     irq_done
+        move.l  d0,a2
+        lea     irq_signature(pc),a3
+        moveq   #(irq_signature_end-irq_signature)/2-1,d2
+irq_compare:
+        cmpm.w  (a3)+,(a2)+
+        dbne    d2,irq_compare
+        bne     irq_done
+        lea     irq_original(pc),a2
+        move.l  d0,(a2)+
+        move.l  a4,(a2)
+        lea     irq_serial(pc),a2
+        move.l  a2,IRQ_ENTRY(a1)                ; Publish last, after all checks
+irq_done:
+        movem.l (a7)+,d1-d3/a0-a4
+        move.w  (a7)+,sr
+        moveq   #0,d0
+        rts
+
+;------------------------------------------------------------------------------
+; irq_serial
+; Input:     a3 SER1 linkage, a6 system variables. Called by SMSQ/E only.
+; Output:    native queued transmit tail services both ports.
+; Preserves: a6. External dispatcher saves the interrupt scratch registers.
+; Modifies:  d0-d3/a0-a5, CCR. No traps, allocation or waiting.
+; Delegate the entire interrupt before consuming any byte if ownership changes.
+;------------------------------------------------------------------------------
+irq_serial:
+        move.l  irq_channel(pc),a0
+        lea     SER_STRIDE(a3),a4
+        cmpa.l  SPC_LINK(a0),a4
+        bne     irq_native
+        cmpi.l  #SER1_BASE,SPD_BASE(a3)
+        bne     irq_native
+        cmpi.l  #SER2_USB,SPD_BASE(a4)
+        bne     irq_native
+        tst.b   SPD_HAND(a4)
+        bne     irq_native
+        move.l  SPD_IBUF(a4),d0
+        ble     irq_native
+        btst    #0,d0
+        bne     irq_native
+        cmp.l   SPC_IBUF(a0),d0
+        bne     irq_native
+        move.l  d0,a2
+        tst.b   (a2)                            ; Fixed ring
+        bpl     irq_native
+        tst.w   BUF_EOF(a2)                     ; Raw SPP requires zero EOF and parity
+        bne     irq_native
+        tst.b   SPB_CR(a2)
+        bne     irq_native
+
+        move.l  a2,d0
+        addi.l  #BUF_START,d0
+        cmp.l   BUF_GET(a2),d0
+        bhi     irq_native
+        cmp.l   BUF_PUT(a2),d0
+        bhi     irq_native
+        move.l  BUF_END(a2),d0
+        cmp.l   BUF_GET(a2),d0
+        bls     irq_native
+        cmp.l   BUF_PUT(a2),d0
+        bls     irq_native
+        move.l  irq_original(pc),a4
+        jsr     STOCK_RX(a4)                    ; Keep the original SER1 receiver
+        adda.w  #SER_STRIDE,a3
+        bsr     irq_receive
+        move.l  irq_original(pc),a4
+        jmp     STOCK_TX(a4)                    ; Expects a3 pointing to SER2
+irq_native:
+        move.l  irq_original(pc),a4
+        jmp     (a4)
+
+;------------------------------------------------------------------------------
+; irq_receive
+; Drain available raw SER2 bytes into the native ring, leaving one slot free.
+; Input:     a3 SER2 linkage. The consumer cannot run during this interrupt.
+; Output:    updated producer pointer. Native input callback resumes a full ring.
+; Preserves: a3/a6, d1-d2/d4-d7. Modifies d3/a0-a2/a4-a5 and CCR.
+;------------------------------------------------------------------------------
+irq_receive:
+        tst.b   SPD_IACT(a3)
+        beq     irq_return
+        move.l  SPD_BASE(a3),a4
+        btst    #RX_EMPTY,TX_STATUS(a4)
+        bne     irq_return
+        move.l  SPD_IBUF(a3),a2
+        move.l  BUF_PUT(a2),a5
+        lea     BUF_START(a2),a0
+        move.l  BUF_END(a2),a1
+irq_span:
+        move.l  BUF_GET(a2),d3
+        sub.l   a5,d3
+        bgt     irq_reserve
+        move.l  a1,d3
+        sub.l   a5,d3
+        cmpa.l  BUF_GET(a2),a0
+        bne     irq_limit
+irq_reserve:
+        subq.l  #1,d3
+irq_limit:
+        tst.l   d3
+        ble     irq_full
+        cmpi.l  #DBRA_BYTES,d3
+        bls     irq_count
+        move.l  #DBRA_BYTES,d3
+irq_count:
+        subq.w  #1,d3
+irq_byte:
+        btst    #RX_EMPTY,TX_STATUS(a4)
+        bne     irq_publish
+        move.b  RX_DATA(a4),(a5)+
+        dbra    d3,irq_byte
+        cmpa.l  a1,a5
+        bne     irq_span
+        move.l  a0,a5
+        bra     irq_span
+irq_full:
+        btst    #RX_EMPTY,TX_STATUS(a4)
+        bne     irq_publish
+        sf      SPD_IACT(a3)                    ; Leave unread data in the FIFO
+        bclr    #RX_ENABLE,TX_STATUS(a4)
+irq_publish:
+        move.l  a5,BUF_PUT(a2)
+irq_return:
+        rts
+
+; Resident data initialised once inside SMS.XTOP. Zero means native IRQ.
+irq_original:
+        dc.l    0
+irq_channel:
+        dc.l    0
+
+; Exact stock QIMSI Gold 3.43 SPP receive and transmit entries, including
+; displacements. Only this layout permits the STOCK_RX and STOCK_TX offsets.
+irq_signature:
+        dc.w    $6112,$4a39,$0001,$c000,$6700,$00a0,$487a,$0096
+        dc.w    $d6fc,$00a0,$286b,$0050,$082c,$0001,$0008,$6670
+        dc.w    $122c,$0004,$4a2b,$0088,$6766,$202b,$0078,$6f60
+        dc.w    $2440,$2a6a,$0018,$4eba,$bf1c,$2600,$6f52,$5343
+        dc.w    $102a,$0010,$5300,$6f12,$1001,$4a2a,$0011,$6704
+        dc.w    $0880,$0007,$0c00,$001a,$6738,$102a,$0013,$670a
+        dc.w    $b200,$6606,$122a,$0012,$6712,$1ac1,$bbea,$0014
+        dc.w    $6d04,$4bea,$0020,$bbea,$001c,$6710,$082c,$0001
+        dc.w    $0008,$6608,$122c,$0004,$51cb,$ffb6,$254d,$0018
+        dc.w    $4e75,$254d,$0018,$4eba,$bcb6,$50eb,$0078,$51eb
+        dc.w    $0088,$4e75,$6104,$96fc,$00a0,$286b,$0050,$4a2b
+        dc.w    $0089,$6732,$202b,$007c,$6f28,$2440,$767f,$082c
+        dc.w    $0000,$0008,$671a,$4eba,$c13a,$670e,$6d14,$5301
+        dc.w    $6d0e,$6e04,$720c,$6002,$721a,$1881,$51cb,$ffe0
+        dc.w    $4e75,$51eb,$0089,$08ac,$0006,$0008,$4e75
+irq_signature_end:
+
 ; Select audited QIMSI Gold USB profiles. Other SMSQ/E targets fail closed.
 ; Minerva4Q68 requires its known trap prologue, MT.INF version and machine ID.
 ; A0=sysvars, D2=MT.INF version, A4=cleared linkage. Scratch D1/A2.
@@ -373,9 +786,9 @@ ini_prof cmpi.l   #smsq_id,sv_idnt(a0)
          andi.w   #$1F,d1
          cmpi.w   #qimsi_id,d1
          bne      ip_no
-         move.b   #1,$61(a4)
+        move.b  #SMSQ_USB,PROFILE_OFFSET(a4)
          bra      ip_old
-ip_minq  move.l   $84,a2                    ; recognize native Minerva trap stack
+ip_minq  move.l   $84.w,a2                    ; recognize native Minerva trap stack
          move.l   a2,d1
          beq      ip_old
          btst     #0,d1
@@ -398,7 +811,7 @@ ip_mach  moveq    #0,d1
          andi.w   #$1F,d1
          cmpi.w   #qimsi_id,d1
          bne      ip_old
-         move.b   #2,$61(a4)
+        move.b  #MIN_USB,PROFILE_OFFSET(a4)
 ip_old   moveq    #0,d0
          rts
 ip_no    moveq    #err.ni,d0
@@ -429,7 +842,7 @@ im_no    moveq    #err.ni,d0
 ; Use Minerva MT.EXTOP to update its defaults atomically in supervisor mode.
 ; Refuse an already-open port; no existing queues or channels are modified.
 ini_mbuf movem.l  d1-d3/a0-a3,-(a7)
-         lea      mb_setup,a2
+         lea      mb_setup(pc),a2
          moveq    #3,d0                     ; MT.EXTOP (callback returns with RTE)
          trap     #1
          movem.l  (a7)+,d1-d3/a0-a3
@@ -440,7 +853,7 @@ mb_setup ori.w    #$0700,sr
          moveq    #31,d3
 mb_scan  move.l   a1,d0
          beq      mb_nf
-         bsr      ini_mchk
+         bsr.s    ini_mchk
          beq      mb_found
          move.l   (a1),a1
          dbra     d3,mb_scan
@@ -494,6 +907,7 @@ op_main  movem.l  d4-d7/a0-a1/a3-a6,-(a7)
          clr.w    snl_err(a5)
          clr.l    snl_buf(a5)
          clr.l    snl_hand(a5)
+        clr.w   SNL_WIDE(a5)                    ; clear both read and write size flags
          cmpi.b   #-1,fs_acces(a5)          ; QDOS DELETE enters through directory OPEN
          beq      op_valid
          cmpi.b   #io.dir,fs_acces(a5)
@@ -518,7 +932,20 @@ op_nlen  cmpi.w   #fs.nmlen,d6
          move.l   $54(a3),snl_txp(a5)
          cmpi.b   #-1,snl_mode(a5)
          beq      op_ready
-         bsr      snl_allc
+        moveq   #SNL_LARGE,d0
+        beq     op_alloc
+        cmpi.b  #io.dir,snl_mode(a5)
+        beq     op_alloc
+        moveq   #SMSQ_CAP,d0
+        cmpi.b  #SMSQ_USB,PROFILE_OFFSET(a3)
+        beq     op_large
+        cmpi.b  #MIN_USB,PROFILE_OFFSET(a3)
+        bne     op_alloc
+        moveq   #MIN_CAP,d0
+op_large:
+        move.b  d0,SNL_WIDE(a5)                 ; Allocation and refill share this limit
+        st      SNL_WBIG(a5)
+op_alloc bsr      snl_allc
          bne      op_err
 op_ready bsr      snl_rdy
          bne      op_err
@@ -542,7 +969,7 @@ op_name  move.b   (a4)+,d1
          bsr      snl_send
          bne      op_err
          subq.w   #1,d6
-         bne      op_name
+         bne.s    op_name
 op_reply bsr      snl_stat
          bne      op_err
          cmpi.b   #-1,snl_mode(a5)
@@ -783,7 +1210,7 @@ io_info  moveq    #$18,d1
          moveq    #10,d6
 io_icopy move.b   (a2)+,(a1)+
          subq.w   #1,d6
-         bne      io_icopy
+         bne.s    io_icopy
          adda.w   #10,a7
          move.l   d5,d1
          bra      io_ok
@@ -815,7 +1242,7 @@ io_rsend move.b   (a4)+,d1
          bsr      snl_send
          bne      io_ret
          subq.w   #1,d6
-         bne      io_rsend
+         bne.s    io_rsend
          bsr      snl_stat
          bne      io_ret
 ; Keep the QDOS channel's filename in step with the acknowledged host name.
@@ -826,7 +1253,7 @@ io_rsend move.b   (a4)+,d1
          lea      fs_fname+2(a5),a2
 io_rcopy move.b   (a4)+,(a2)+
          subq.w   #1,d5
-         bne      io_rcopy
+         bne.s    io_rcopy
          bra      io_ok
 io_rbad moveq    #err.bn,d0
          bra      io_ret
@@ -913,7 +1340,7 @@ io_xread suba.w  #64,a7
          moveq    #64,d6
 io_xcopy move.b   (a2)+,(a1)+
          subq.w   #1,d6
-         bne      io_xcopy
+         bne.s    io_xcopy
 io_xerr  move.l   a4,a1
          adda.w   #64,a7
          move.l   d5,d1
@@ -942,7 +1369,7 @@ io_hlen  moveq    #$15,d1
          beq      io_hdone                  ; zero length must not enter copy loop
 io_hcopy move.b   (a2)+,(a1)+
          subq.w   #1,d6
-         bne      io_hcopy
+         bne.s    io_hcopy
 io_hdone adda.w   #64,a7
          move.l   d5,d1
          bra      io_ok
@@ -980,7 +1407,7 @@ io_rest  move.l   ch_drivr(a5),a2
 ; ----------------------------------------------------------------------------
 
 ; Transfer D5 bytes at A1. D7=0 read, 1 write, 2 line.
-; Reads use a 512-byte cache; writes remain acknowledged blocks.
+; Reads use a private cache. Each WRITE is acknowledged by the host.
 ; Only bytes delivered to the caller advance its buffer/file position.
 
 snl_xfer moveq    #0,d4
@@ -997,10 +1424,13 @@ snl_xfer moveq    #0,d4
          clr.w    snl_err(a5)
 x_next   tst.l    d5
          beq      x_full
+        move.l  #SNL_WMIN,d6
+        tst.b   SNL_WBIG(a5)
+        beq     x_limit
+        move.l  #SNL_WMAX,d6
+x_limit  cmp.l    d6,d5
+        bcc     x_count
          move.l   d5,d6
-         cmpi.l   #512,d6
-         bls      x_count
-         move.l   #512,d6
 x_count  moveq    #$13,d1                   ; WRITE command
 x_req    move.b   #1,snl_phas(a5)
          clr.w    snl_rx(a5)
@@ -1018,9 +1448,22 @@ x_write  move.b   #4,snl_phas(a5)           ; payload transmission
          move.l   d0,-(a7)
          bsr      snl_getw
          bne      x_pop
+        move.w  d1,snl_cnt(a5)
          cmp.l    d6,d1
          bhi      x_badp
-         adda.l   d1,a1
+
+; Older daemons consume an oversized WRITE frame and reject it before
+; writing. Retry only a complete Bad Parameter ACK with a zero count.
+        tst.l   d1
+        bne     x_ack
+        cmpi.l  #SNL_WMIN,d6
+        bls     x_ack
+        cmpi.l  #err.bp,(a7)
+        bne     x_ack
+        addq.l  #4,a7
+        clr.b   SNL_WBIG(a5)
+        bra     x_next
+x_ack    adda.l   d1,a1
          add.l    d1,d4
          sub.l    d1,d5
          add.l    d1,fs_nblok(a5)
@@ -1058,7 +1501,7 @@ x_ret    move.l   d4,d1
 ; Read-ahead cache
 ; ----------------------------------------------------------------------------
 
-; Read/line operations use the current channel's private 512-byte buffer.
+; Read/line operations use the current channel's private cache.
 ; Cache offsets are independent of the logical file position. Seeking within
 ; the window reuses it; seeking outside refills at the requested position.
 ; EOF/errors accompanying prefetched data are deferred until that data has
@@ -1080,7 +1523,7 @@ r_next   tst.l    d5
          bne      r_ret
 r_fill   bsr      snl_fill
          bne      r_ret
-         bra      r_next
+         bra.s    r_next
 r_have   move.l   snl_buf(a5),a4
          adda.l   d2,a4
          cmpi.l   #2,d7
@@ -1151,7 +1594,7 @@ r_ret    move.l   d4,d1
 ; Read-ahead buffer refill
 ; ----------------------------------------------------------------------------
 
-; Fetch a complete <=512-byte reply into private storage, preserving caller
+; Fetch a complete READ reply into private storage, preserving caller
 ; A1/D4/D5/D7. Count/status and payload must ALL arrive before publishing
 ; the cache. A zero-byte error is returned immediately; a short EOF block
 ; supplies data now and reports EOF only when the caller reaches its end.
@@ -1162,11 +1605,24 @@ snl_fill movem.l  d2-d7/a1-a4,-(a7)
          clr.w    snl_err(a5)
          move.l   fs_nblok(a5),d1
          move.l   d1,snl_base(a5)
-         move.b   #1,snl_phas(a5)
+        move.l  #SNL_RMIN,d6
+        tst.b   SNL_WIDE(a5)
+        beq     cf_req
+        cmpi.l  #2,d7                           ; keep the usual line read-ahead
+        beq     cf_req
+        cmp.l   d6,d5                           ; keep the minimum read-ahead window
+        bls     cf_req
+        moveq   #0,d6
+        move.b  SNL_WIDE(a5),d6
+        rol.w   #8,d6                           ; Decode the allocated byte count
+        cmp.l   d6,d5
+        bcc     cf_req
+        move.l  d5,d6
+cf_req   move.b   #1,snl_phas(a5)
          clr.w    snl_rx(a5)
          moveq    #$12,d1
          move.l   snl_base(a5),d2
-         move.l   #512,d3
+        move.l  d6,d3
          bsr      snl_req
          bne      cf_ret
          move.b   #2,snl_phas(a5)
@@ -1194,11 +1650,23 @@ cf_hok   moveq    #0,d5
          move.b   2(a7),d5
          move.w   d5,snl_cnt(a5)
          move.b   #5,snl_phas(a5)
-         cmpi.l   #512,d5
+        cmp.l   d6,d5
          bhi      cf_bad
-         tst.l    d4
+
+; Older daemons return a complete Bad Parameter reply with no payload
+; when the requested count exceeds 512. Retry the read once at that size.
+        cmpi.l  #err.bp,d4
+        bne     cf_stat
+        tst.l   d5
+        bne     cf_stat
+        cmpi.l  #SNL_RMIN,d6
+        bls     cf_stat
+        clr.b   SNL_WIDE(a5)
+        move.l  #SNL_RMIN,d6
+        bra     cf_req
+cf_stat  tst.l    d4
          bne      cf_data
-         cmpi.l   #512,d5                   ; success must satisfy the 512-byte request
+        cmp.l   d6,d5                           ; success must satisfy the request
          bne      cf_bad
 cf_data  tst.l    d5
          beq      cf_empty
@@ -1224,13 +1692,13 @@ cf_ret   adda.w   #8,a7
 ; Bulk serial receive
 ; ----------------------------------------------------------------------------
 
-; Receive D2.W bytes at A1 using ROM IO.FSTRG, for headers and payload.
+; Receive D2.W bytes at A1 via ring or native IO.FSTRG, for headers and payload.
 ; Legacy QDOS may still have request bytes queued: service its validated
 ; serial task while waiting. USB has no callback and skips this work.
 ; The ROM may return a
 ; partial batch with ERR.NC; retry only the remainder, D1 initially zero.
 ; Return D0=status, D1=total received, A1 advanced by that count.
-; Preserve D2-D7/A0/A2-A6. Timeout is 3 seconds without progress, with
+; Preserve D2-D7/A0/A2-A6. Timeout is 5 seconds without progress, with
 ; a finite retry bound even if the RTC stops. Never publish partial data.
 
 snl_bget movem.l  d2-d7/a0/a2-a6,-(a7)
@@ -1248,23 +1716,22 @@ snl_bget movem.l  d2-d7/a0/a2-a6,-(a7)
 bg_again tst.l    snl_txp(a5)               ; queued request may still need sending
          beq      bg_fetch
          bsr      snl_kick
-bg_fetch movem.l  d4-d7/a2-a6,-(a7)
-         move.l   snl_serp(a5),a0
-         move.l   ch_drivr(a0),a4
-         lea      -$18(a4),a3
-         move.l   $04(a4),a4
-         moveq    #io.fstrg,d0
-         moveq    #0,d1                     ; fresh count for this ROM invocation
-         move.l   d4,d2
-         sub.l    d5,d2
-         moveq    #0,d3
-         moveq    #0,d7
-         jsr      (a4)
-         movem.l  (a7)+,d4-d7/a2-a6
-         move.w   d0,snl_last(a5)
-         move.l   d4,d2
-         sub.l    d5,d2
-         cmp.l    d2,d1
+bg_fetch move.l d4,d2
+        sub.l   d5,d2
+        cmpi.l  #SER_RX_MAX,d2
+        bls     bg_batch
+        move.l  #SER_RX_MAX,d2
+
+; Preserve this call's limit across the native driver. A count that fits
+; the SNL reply can still overrun a single SER2 request.
+bg_batch movem.l d2/d4-d7/a2-a6,-(a7)
+        move.l  snl_serp(a5),a0
+        move.l  ch_drivr(a0),a4
+        move.l  IO_ENTRY(a4),a4
+        bsr     rx_fetch
+        movem.l (a7)+,d2/d4-d7/a2-a6
+        move.w  d0,snl_last(a5)
+        cmp.l   d2,d1
          bhi      bg_dead                   ; ROM count must fit requested remainder
          add.l    d1,d5
          add.w    d1,snl_rx(a5)
@@ -1280,13 +1747,13 @@ bg_count cmp.l    d4,d5
          trap     #1
          move.l   d1,d6
          move.l   #262143,d7
-         bra      bg_again
+        bra     bg_again
 bg_wait  subq.l   #1,d7
          beq      bg_dead
          moveq    #$13,d0
          trap     #1
          sub.l    d6,d1
-         cmpi.l   #snl_time,d1
+        cmpi.l  #SNL_TIME,d1
          bcs      bg_again
 bg_dead  moveq    #err.te,d0
 bg_fail  st       snl_dead(a5)
@@ -1297,17 +1764,163 @@ bg_ret   move.l   d5,d1
          tst.l    d0
          rts
 
+;------------------------------------------------------------------------------
+; raw_ser2
+; Verify the channel selected at installation before using its private layout.
+; Input:     a0 serial CDB, a4 current dispatch entry, a5 SNL CDB.
+; Output:    Z set for raw USB with no flow control, a3 validated port on match.
+; Preserves: d0-d6/a0-a1/a4-a6. Modifies d7/a2-a3 and CCR.
+;------------------------------------------------------------------------------
+raw_ser2:
+        move.l  ch_drivr(a5),a2
+        move.l  a4,d7
+        cmp.l   TX_SAVED(a2),d7
+        bne     raw_return
+        move.l  a0,d7
+        cmp.l   TX_CDB(a2),d7
+        bne     raw_return
+        tst.w   SPC_PRTY(a0)
+        bne     raw_return
+        btst    #0,SPC_XLAT+1(a0)
+        bne     raw_return
+        tst.w   SPC_LFCR(a0)
+        bne     raw_return
+        tst.w   SPC_FZ(a0)
+        bne     raw_return
+        move.l  SPC_LINK(a0),d7
+        cmp.l   TX_LINK(a2),d7
+        bne     raw_return
+        move.l  d7,a3
+        cmpi.l  #SER2_USB,SPD_BASE(a3)
+        bne     raw_return
+        tst.b   SPD_HAND(a3)
+raw_return:
+        rts
+
+;------------------------------------------------------------------------------
+; rx_fetch
+; Drain a verified stock SER2 ring. Only the IRQ produces bytes.
+; Input:     a0 serial CDB, a1 destination, a4 live I/O entry, a5 SNL CDB,
+;            d2.l request in bytes (1..SER_RX_MAX).
+; Output:    d0.l status, d1.l copied, a1 advanced. Partial data returns ERR.NC.
+; Preserves: snl_bget saves d2/d4-d7/a2-a6 across this call. Native I/O and
+;            input reactivation may modify scratch registers and CCR.
+; No allocation or waiting. Only fall back before consuming the first byte.
+;------------------------------------------------------------------------------
+rx_fetch:
+        bsr     raw_ser2
+        bne     rx_native
+        move.l  SPC_IOPR(a0),d7
+        ble     rx_native
+        btst    #0,d7
+        bne     rx_native
+        move.l  SPC_IBUF(a0),d7
+        ble     rx_native
+        btst    #0,d7
+        bne     rx_native
+        cmp.l   SPD_IBUF(a3),d7
+        bne     rx_native
+        move.l  d7,a2
+        tst.b   (a2)                            ; Negative tag denotes a fixed ring
+        bpl     rx_native
+        tst.b   BUF_EOF(a2)
+        bmi     rx_native
+        move.l  a2,d7
+        addi.l  #BUF_START,d7
+        cmp.l   BUF_GET(a2),d7
+        bhi     rx_native
+        cmp.l   BUF_PUT(a2),d7
+        bhi     rx_native
+        move.l  BUF_END(a2),d7
+        cmp.l   BUF_GET(a2),d7
+        bls     rx_native
+        cmp.l   BUF_PUT(a2),d7
+        bls     rx_native
+
+        movem.l d4/a4,-(a7)                    ; Preserve native callback context
+        moveq   #0,d1
+rx_span:
+        move.l  BUF_GET(a2),a4
+        move.l  BUF_PUT(a2),d3                  ; Snapshot the IRQ's published position
+        sub.l   a4,d3
+        beq     rx_empty
+        bpl     rx_limit
+        move.l  BUF_END(a2),d3                  ; Wrapped data ends at the ring boundary
+        sub.l   a4,d3
+rx_limit:
+        move.l  d2,d4
+        sub.l   d1,d4
+        cmp.l   d4,d3
+        bls     rx_copy
+        move.l  d4,d3
+rx_copy:
+        add.l   d3,d1
+        cmpi.w  #8,d3
+        bcs     rx_tail
+        move.l  a4,d4
+        move.l  a1,d0
+        eor.l   d0,d4
+        btst    #0,d4                           ; Opposite parity requires byte copies
+        bne     rx_tail
+        btst    #0,d0
+        beq     rx_aligned
+        move.b  (a4)+,(a1)+
+        subq.w  #1,d3
+rx_aligned:
+        move.w  d3,d4
+        lsr.w   #2,d4
+        subq.w  #1,d4
+rx_long:
+        move.l  (a4)+,(a1)+
+        dbra    d4,rx_long
+        andi.w  #3,d3
+rx_tail:
+        subq.w  #1,d3
+        bmi     rx_advance
+rx_byte:
+        move.b  (a4)+,(a1)+
+        dbra    d3,rx_byte
+rx_advance:
+        cmpa.l  BUF_END(a2),a4
+        bne     rx_publish
+        lea     BUF_START(a2),a4
+rx_publish:
+        move.l  a4,BUF_GET(a2)                  ; IRQ may now reuse the copied span
+        cmp.l   d2,d1
+        bcs     rx_span
+        moveq   #0,d0
+        bra     rx_reactivate
+rx_empty:
+        moveq   #err.nc,d0
+rx_reactivate:
+        movem.l (a7)+,d4/a4
+; Preserve the stock SPP completion convention, including status flags.
+        moveq   #0,d3
+        moveq   #0,d7
+        move.l  SPC_IOPR(a0),a2
+        tst.l   d0
+        jmp     (a2)
+rx_native:
+        move.l  ch_drivr(a0),a3
+        suba.w  #SNL_LINK,a3
+        moveq   #io.fstrg,d0
+        moveq   #0,d1
+        moveq   #0,d3
+        moveq   #0,d7
+        jsr     (a4)
+        rts
+
 ; ----------------------------------------------------------------------------
 ; Bulk serial transmit
 ; ----------------------------------------------------------------------------
 
 ; Queue D2.W payload bytes from A1 using IO.SSTRG. Each invocation starts
-; D1/D3/D7 at zero and requests only the unqueued remainder. The driver may
+; D1/D3/D7 at zero and requests up to 512 bytes of the remainder. The driver may
 ; advance A1 and return a partial count with ERR.NC (or success).
 ; Return D0=status, D1=total queued. Preserve D2-D7/A0-A6, INCLUDING A1:
 ; queuing bytes is not acknowledgement; x_write advances only on host reply.
 ; Kick the validated legacy ROM service around each batch; USB needs no kick.
-; Bound retries and reset the 3-second idle deadline only on progress.
+; Bound retries and reset the five-second idle deadline only on progress.
 ; A partial/error packet poisons the channel and must never be replayed.
 
 snl_bput movem.l  d2-d7/a0-a6,-(a7)
@@ -1323,23 +1936,19 @@ snl_bput movem.l  d2-d7/a0-a6,-(a7)
          move.l   d1,d6
          move.l   #262143,d7
 bp_again bsr      snl_kick
-         movem.l  d4-d7/a2-a6,-(a7)
+        move.l  d4,d2
+        sub.l   d5,d2
+        cmpi.l  #SNL_WMIN,d2
+        bls     bp_batch
+        move.l  #SNL_WMIN,d2                    ; stay on the existing direct SER2 path
+bp_batch movem.l  d2/d4-d7/a2-a6,-(a7)
          move.l   snl_serp(a5),a0
          move.l   ch_drivr(a0),a4
-         lea      -$18(a4),a3
-         move.l   $04(a4),a4
-         moveq    #io.sstrg,d0
-         moveq    #0,d1                     ; fresh count for each direct invocation
-         move.l   d4,d2
-         sub.l    d5,d2
-         moveq    #0,d3
-         moveq    #0,d7
-         jsr      (a4)
-         movem.l  (a7)+,d4-d7/a2-a6
+        move.l  IO_ENTRY(a4),a4
+        bsr     tx_submit
+        movem.l (a7)+,d2/d4-d7/a2-a6
          move.w   d0,snl_last(a5)
          bsr      snl_kick                  ; start/drain even a partially queued batch
-         move.l   d4,d2
-         sub.l    d5,d2
          cmp.l    d2,d1
          bhi      bp_dead                   ; count must fit requested remainder
          add.l    d1,d5
@@ -1355,14 +1964,14 @@ bp_count cmp.l    d4,d5
          trap     #1
          move.l   d1,d6
          move.l   #262143,d7
-         bra      bp_again
+         bra.s    bp_again
 bp_wait  subq.l   #1,d7
          beq      bp_dead
          moveq    #$13,d0
          trap     #1
          sub.l    d6,d1
-         cmpi.l   #snl_time,d1
-         bcs      bp_again
+        cmpi.l  #SNL_TIME,d1
+        bcs     bp_again
 bp_dead  moveq    #err.te,d0
 bp_fail  st       snl_dead(a5)
          bra      bp_ret
@@ -1371,6 +1980,58 @@ bp_ret   move.l   d5,d1
          movem.l  (a7)+,d2-d7/a0-a6
          tst.l    d0
          rts
+
+;------------------------------------------------------------------------------
+; tx_submit
+; Send one raw batch only when the stock driver has no earlier bytes queued.
+; Input:     a0 SER2 CDB, a1 source, a4 current native entry, a5 SNL CDB,
+;            d2.l requested bytes (1..512).
+; Output:    d0.l status, d1.l accepted count, a1 advanced by that count.
+; Preserves: caller saves d2/d4-d7/a2-a6. Native I/O can clobber all scratch.
+; No wait inside the FIFO loop. snl_bput retries only the unsent suffix.
+;------------------------------------------------------------------------------
+tx_submit:
+        bsr     raw_ser2
+        bne     tx_native
+        tst.b   SPD_OACT(a3)
+        bne     tx_native
+        move.l  SPC_OBUF(a0),d7
+        ble     tx_native
+        btst    #0,d7
+        bne     tx_native
+        cmp.l   SPD_OBUF(a3),d7
+        bne     tx_native
+        move.l  d7,a2
+        tst.b   BUF_EOF(a2)
+        bmi     tx_native
+        tst.l   BUF_NEXT(a2)
+        bne     tx_native
+        move.l  BUF_PUT(a2),d7
+        cmp.l   BUF_GET(a2),d7
+        bne     tx_native
+        move.l  SPD_BASE(a3),a2
+        moveq   #0,d1
+tx_send:
+        btst    #TX_READY,TX_STATUS(a2)
+        beq     tx_partial
+        move.b  (a1)+,(a2)
+        addq.l  #1,d1
+        cmp.l   d2,d1
+        bcs     tx_send
+        moveq   #0,d0
+        rts
+tx_partial:
+        moveq   #err.nc,d0
+        rts
+tx_native:
+        move.l  ch_drivr(a0),a3
+        suba.w  #SNL_LINK,a3
+        moveq   #io.sstrg,d0
+        moveq   #0,d1
+        moveq   #0,d3
+        moveq   #0,d7
+        jsr     (a4)
+        rts
 
 ; ----------------------------------------------------------------------------
 ; Readiness handshake
@@ -1433,8 +2094,8 @@ hs_wait  subq.l   #1,d7
          moveq    #$13,d0
          trap     #1
          sub.l    d6,d1
-         cmpi.l   #snl_time,d1
-         bcs      hs_poll
+        cmpi.l  #SNL_TIME,d1
+         bcs.s    hs_poll
 hs_dead  moveq    #err.te,d0                ; no file request was sent: safe to retry
          bra      hs_ret
 hs_ok    moveq    #0,d0
@@ -1517,10 +2178,10 @@ cl_done  move.l   d0,d5
          subq.b   #1,fs_files(a2)
          lea      fs_next(a5),a0
          lea      sv_fslst(a6),a1
-         move.w   $D4,a4                    ; UT.UNLNK / MEM.RLST
+         move.w   $D4.w,a4                    ; UT.UNLNK / MEM.RLST
          jsr      (a4)
          move.l   a5,a0
-         move.w   $C2,a4                    ; MM.RECHP / MEM.RCHP
+         move.w   $C2.w,a4                    ; MM.RECHP / MEM.RCHP
          jsr      (a4)
          move.l   (a7)+,a2
          clr.b    $32(a2)
@@ -1545,16 +2206,34 @@ ent_busy move.l   (a7)+,a2
          moveq    #err.nc,d0                ; no bytes sent: QDOS may retry safely
          rts
 
+; -----------------------------------------------------------------------------
 ; Heap helpers preserve driver state and the original error on release.
+;------------------------------------------------------------------------------
+; snl_allc
+; Allocate a private read buffer. Memory pressure only disables large reads.
+; Input:     a5 points to the open channel with block flags initialised.
+; Output:    d0.l = QDOS status, Z set on success. CLOSE owns the buffer.
+; Preserves: d1-d7/a0-a6. Modifies d0, CCR, snl_buf and SNL_WIDE.
+;------------------------------------------------------------------------------
 snl_allc movem.l d1-d3/a0-a3,-(a7)
-         moveq    #$18,d0
-         move.l   #512,d1
+        moveq   #0,d1
+        move.b  SNL_WIDE(a5),d1
+        beq     sa_small
+        rol.w   #8,d1
+        bra     sa_try
+sa_try   moveq    #$18,d0
          moveq    #0,d2
          moveq    #0,d3
          trap     #1
          tst.l    d0
-         bne      sa_ret
-         move.l   a0,snl_buf(a5)
+        beq     sa_store
+        tst.b   SNL_WIDE(a5)
+        beq     sa_ret
+        clr.b   SNL_WIDE(a5)
+sa_small:
+        move.l  #SNL_RMIN,d1
+        bra     sa_try
+sa_store move.l   a0,snl_buf(a5)
 sa_ret   movem.l  (a7)+,d1-d3/a0-a3
          tst.l    d0
          rts
@@ -1615,65 +2294,65 @@ sc_ret   movem.l  (a7)+,d2
 
 dbg_io   movem.l  d0-d7/a0-a6,-(a7)
          move.l   d0,d4
-         lea      dbg_itxt,a2
+         lea      dbg_itxt(pc),a2
          bra      dbg_msg
 dbg_open movem.l  d0-d7/a0-a6,-(a7)
          moveq    #0,d4
          move.b   fs_acces(a5),d4
-         lea      dbg_otxt,a2
+         lea      dbg_otxt(pc),a2
          bra      dbg_msg
 dbg_host movem.l  d0-d7/a0-a6,-(a7)
          move.l   d0,d4
-         lea      dbg_htxt,a2
+         lea      dbg_htxt(pc),a2
          bra      dbg_msg
 dbg_rhi  movem.l  d0-d7/a0-a6,-(a7)
          moveq    #0,d4
          move.w   snl_rx(a5),d4
          lsr.w    #8,d4
-         lea      dbg_vtxt,a2
+         lea      dbg_vtxt(pc),a2
          bra      dbg_msg
 dbg_rx   movem.l  d0-d7/a0-a6,-(a7)
          moveq    #0,d4
          move.w   snl_rx(a5),d4
-         lea      dbg_rtxt,a2
+         lea      dbg_rtxt(pc),a2
          bra      dbg_msg
 dbg_ser  movem.l  d0-d7/a0-a6,-(a7)
          moveq    #0,d4
          move.w   snl_last(a5),d4
-         lea      dbg_stxt,a2
+         lea      dbg_stxt(pc),a2
          bra      dbg_msg
 dbg_fail movem.l  d0-d7/a0-a6,-(a7)
          move.l   d0,d4
-         lea      dbg_ftxt,a2
+         lea      dbg_ftxt(pc),a2
          bra      dbg_msg
 dbg_call movem.l  d0-d7/a0-a6,-(a7)
          moveq    #0,d4
          move.b   snl_call(a5),d4
-         lea      dbg_ctxt,a2
+         lea      dbg_ctxt(pc),a2
          bra      dbg_msg
 dbg_phas movem.l  d0-d7/a0-a6,-(a7)
          moveq    #0,d4
          move.b   snl_phas(a5),d4
-         lea      dbg_ptxt,a2
+         lea      dbg_ptxt(pc),a2
          bra      dbg_msg
 dbg_hi   movem.l  d0-d7/a0-a6,-(a7)
          moveq    #0,d4
          move.w   snl_cnt(a5),d4
          lsr.w    #8,d4
-         lea      dbg_ktxt,a2
+         lea      dbg_ktxt(pc),a2
          bra      dbg_msg
 dbg_cnt  movem.l  d0-d7/a0-a6,-(a7)
          moveq    #0,d4
          move.w   snl_cnt(a5),d4
-         lea      dbg_ntxt,a2
+         lea      dbg_ntxt(pc),a2
          bra      dbg_msg
 dbg_rom  movem.l  d0-d7/a0-a6,-(a7)
          move.l   d0,d4
-         lea      dbg_ttxt,a2
+         lea      dbg_ttxt(pc),a2
          bra      dbg_msg
 dbg_boot movem.l  d0-d7/a0-a6,-(a7)
          move.l   d0,d4
-         lea      dbg_btxt,a2
+         lea      dbg_btxt(pc),a2
 dbg_msg  suba.w   #40,a7
          move.l   a7,a1
          moveq    #0,d3
@@ -1681,7 +2360,7 @@ dbg_msg  suba.w   #40,a7
          addq.w   #1,d3                     ; copy length word and payload, DBRA count
 dbg_copy move.b   (a2)+,(a1)+
          dbra     d3,dbg_copy
-         lea      dbg_hex,a0
+         lea      dbg_hex(pc),a0
          move.l   d4,d1
          lsr.b    #4,d1
          andi.w   #15,d1
@@ -1691,7 +2370,7 @@ dbg_copy move.b   (a2)+,(a1)+
          move.b   0(a0,d1.w),-2(a1)
          move.l   a7,a1
          suba.l   a0,a0
-         move.w   $D0,a2
+         move.w   UT_MTEXT.w,a2
          jsr      (a2)
          adda.w   #40,a7
          movem.l  (a7)+,d0-d7/a0-a6
@@ -1701,46 +2380,46 @@ dbg_copy move.b   (a2)+,(a1)+
 ; Diagnostic message text
 ; ----------------------------------------------------------------------------
 
-dbg_itxt dc.w     24                        ; text bytes only; exclude Talent alignment padding
+dbg_itxt dc.w     24                        ; text bytes only; exclude alignment padding
          dc.b     'SNL unsupported I/O $00',10
 dbg_iend equ      *
-dbg_otxt dc.w     30                        ; text bytes only; exclude Talent alignment padding
+dbg_otxt dc.w     30                        ; text bytes only; exclude alignment padding
          dc.b     'SNL unsupported OPEN mode $00',10
 dbg_oend equ      *
-dbg_btxt dc.w     28                        ; text bytes only; exclude Talent alignment padding
+dbg_btxt dc.w     28                        ; text bytes only; exclude alignment padding
          dc.b     'SNL installation failed $00',10
 dbg_bend equ      *
-dbg_htxt dc.w     20                        ; text bytes only; exclude Talent alignment padding
+dbg_htxt dc.w     20                        ; text bytes only; exclude alignment padding
          dc.b     'SNL host status $00',10
 dbg_hend equ      *
-dbg_rtxt dc.w     24                        ; text bytes only; exclude Talent alignment padding
+dbg_rtxt dc.w     24                        ; text bytes only; exclude alignment padding
          dc.b     'SNL reply bytes low $00',10
 dbg_rend equ      *
-dbg_stxt dc.w     22                        ; text bytes only; exclude Talent alignment padding
+dbg_stxt dc.w     22                        ; text bytes only; exclude alignment padding
          dc.b     'SNL serial result $00',10
 dbg_send equ      *
-dbg_ftxt dc.w     18                        ; text bytes only; exclude Talent alignment padding
+dbg_ftxt dc.w     18                        ; text bytes only; exclude alignment padding
          dc.b     'SNL I/O error $00',10
 dbg_fend equ      *
-dbg_ctxt dc.w     17                        ; text bytes only; exclude Talent alignment padding
+dbg_ctxt dc.w     17                        ; text bytes only; exclude alignment padding
          dc.b     'SNL I/O call $00',10
 dbg_cend equ      *
          dc.b     0                         ; word alignment
-dbg_ptxt dc.w     23                        ; text bytes only; exclude Talent alignment padding
+dbg_ptxt dc.w     23                        ; text bytes only; exclude alignment padding
          dc.b     'SNL transfer stage $00',10
 dbg_pend equ      *
          dc.b     0                         ; word alignment
-dbg_ktxt dc.w     19                        ; text bytes only; exclude Talent alignment padding
+dbg_ktxt dc.w     19                        ; text bytes only; exclude alignment padding
          dc.b     'SNL count high $00',10
 dbg_kend equ      *
          dc.b     0                         ; word alignment
-dbg_ntxt dc.w     18                        ; text bytes only; exclude Talent alignment padding
+dbg_ntxt dc.w     18                        ; text bytes only; exclude alignment padding
          dc.b     'SNL count low $00',10
 dbg_nend equ      *
-dbg_ttxt dc.w     32                        ; text bytes only; exclude Talent alignment padding
+dbg_ttxt dc.w     32                        ; text bytes only; exclude alignment padding
          dc.b     'SNL ROM TX task unavailable $00',10
 dbg_tend equ      *
-dbg_vtxt dc.w     25                        ; text bytes only; exclude Talent alignment padding
+dbg_vtxt dc.w     25                        ; text bytes only; exclude alignment padding
          dc.b     'SNL reply bytes high $00',10
 dbg_vend equ      *
          dc.b     0                         ; word alignment
@@ -1798,8 +2477,8 @@ st_again bsr      snl_kick                  ; drain/start queued output without 
          moveq    #$13,d0
          trap     #1
          sub.l    d6,d1
-         cmpi.l   #snl_time,d1
-         bcs      st_again
+        cmpi.l  #SNL_TIME,d1
+         bcs.s    st_again
          bra      st_dead
 st_done  cmpi.l   #io.sbyte,d4
          bne      st_ret
